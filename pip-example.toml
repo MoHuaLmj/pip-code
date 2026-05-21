@@ -1,0 +1,27 @@
+[model]
+provider = "deepseek"           # LLM 提供商：anthropic / openai
+model = "deepseek-v4-flash"      # 模型名称
+temperature = 0.0                # 采样温度
+# api_key = "sk-..."             # 可选：直接指定 API Key
+
+[tools]
+shell_timeout = 120              # Shell 命令超时（秒）
+allowed_commands = ["*"]         # 允许的命令模式列表（"*" = 全部允许）
+
+[agent]
+max_iterations = 50              # Agent 循环最大迭代次数
+context_compress_threshold = 80000  # 上下文压缩阈值（tokens）
+
+# Web 搜索 (免费，无需 API Key)
+[[mcp_servers]]
+name = "web"
+command = "npx"
+args = ["-y", "open-websearch@latest"]
+env = { NODE_ENV = "production", MODE = "stdio", NODE_OPTIONS = "--max-http-header-size=65536" }
+
+# GitHub
+[[mcp_servers]]
+name = "github"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "your github token" }
