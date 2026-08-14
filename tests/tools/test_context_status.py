@@ -1,7 +1,11 @@
 import pytest
 from unittest.mock import MagicMock
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
-from pip_code.tools.context_status import context_status, context_status_tool
+from langchain_core.utils.function_calling import convert_to_openai_tool
+from langgraph.prebuilt import ToolNode
+from langgraph.graph import StateGraph
+from pip_code.agent.state import AgentState
+from pip_code.tools.context_status import context_status, make_context_status_tool
 
 
 class TestContextStatus:
@@ -22,13 +26,28 @@ class TestContextStatus:
         result = context_status(msgs, context_limit=50000)
         assert "危险" in result
 
-    def test_tool_invoke(self):
-        result = context_status_tool.invoke({
-            "messages": [HumanMessage(content="hi"), AIMessage(content="hello")],
-            "context_limit": 200000,
+    def test_tool_uses_injected_state_and_exposes_zero_arguments(self):
+        status_tool = make_context_status_tool(context_limit=200000, base_tokens=100)
+        schema = convert_to_openai_tool(status_tool)["function"]["parameters"]
+        assert schema["properties"] == {}
+
+        call = AIMessage(
+            content="",
+            tool_calls=[{"name": "context_status", "args": {}, "id": "status-1"}],
+        )
+        workflow = StateGraph(AgentState)
+        workflow.add_node("tools", ToolNode([status_tool]))
+        workflow.set_entry_point("tools")
+        workflow.set_finish_point("tools")
+        graph = workflow.compile()
+        result = graph.invoke({
+            "messages": [HumanMessage(content="hi"), call],
+            "project_context": "",
+            "iteration_count": 0,
+            "sub_agent_results": {},
         })
-        assert "Context:" in result
-        assert "%" in result
+        assert "Context:" in result["messages"][-1].content
+        assert "%" in result["messages"][-1].content
 
     def test_empty_messages(self):
         result = context_status([], context_limit=200000)

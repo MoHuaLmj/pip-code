@@ -1,6 +1,8 @@
 import pytest
+from unittest.mock import MagicMock
 from pip_code.context.hook import HookManager, HookResult
 from pip_code.config.model import HooksConfig, HookConfig
+from pip_code.sandbox.runner import SandboxResult
 
 
 class TestHookManager:
@@ -67,3 +69,24 @@ class TestHookManager:
         mgr = HookManager(cfg, project_root="/test/project", thread_id="t1")
         result = mgr.run("PreToolUse", {"tool_name": "grep"})
         assert result.context == "grep"
+
+    def test_hook_uses_sandbox_runner(self, project_root):
+        runner = MagicMock()
+        runner.run.return_value = SandboxResult(
+            stdout='{"continue": true, "context": "sandboxed"}\n',
+            stderr="",
+            returncode=0,
+        )
+        cfg = HooksConfig(PreToolUse=HookConfig(command="check-tool"))
+        mgr = HookManager(
+            cfg,
+            project_root=str(project_root),
+            sandbox_runner=runner,
+        )
+
+        result = mgr.run("PreToolUse", {"tool_name": "shell"})
+
+        assert result.context == "sandboxed"
+        args, kwargs = runner.run.call_args
+        assert args[0] == ["/bin/bash", "-c", "check-tool"]
+        assert kwargs["extra_env"]["PIP_TOOL_NAME"] == "shell"

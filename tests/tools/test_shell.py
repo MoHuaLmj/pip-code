@@ -1,5 +1,7 @@
 import pytest
-from pip_code.tools.shell import shell, _is_dangerous
+from unittest.mock import MagicMock
+from pip_code.sandbox.runner import SandboxResult
+from pip_code.tools.shell import shell, _is_dangerous, set_sandbox_runner
 
 
 class TestDangerousCheck:
@@ -30,3 +32,30 @@ class TestShellTool:
     def test_timeout(self):
         result = shell("sleep 10", timeout=1)
         assert "timeout" in result.lower()
+
+    def test_uses_configured_sandbox(self):
+        runner = MagicMock()
+        runner.policy.project_root = "/project"
+        runner.run.return_value = SandboxResult(
+            stdout="sandboxed\n",
+            stderr="",
+            returncode=0,
+        )
+        set_sandbox_runner(runner)
+        try:
+            result = shell("echo hello")
+        finally:
+            set_sandbox_runner(None)
+
+        assert "sandboxed" in result
+        runner.run.assert_called_once()
+
+    def test_background_is_rejected_in_sandbox(self):
+        runner = MagicMock()
+        runner.policy.project_root = "/project"
+        set_sandbox_runner(runner)
+        try:
+            result = shell("sleep 1", background=True)
+        finally:
+            set_sandbox_runner(None)
+        assert "background commands are disabled" in result

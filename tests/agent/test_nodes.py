@@ -3,6 +3,8 @@ from unittest.mock import MagicMock
 from langchain_core.messages import HumanMessage, AIMessage
 from pip_code.agent.state import AgentState
 from pip_code.agent.nodes import make_think_node, make_route_node
+from pip_code.config.model import AgentConfig
+from langchain_core.messages import ToolMessage, RemoveMessage
 
 
 class TestThinkNode:
@@ -38,6 +40,42 @@ class TestThinkNode:
         assert len(system_msgs) == 1
         assert "Custom prompt" in system_msgs[0].content
         assert "/test" in system_msgs[0].content
+
+    def test_aggressive_compression_returns_state_replacement(self, tmp_path):
+        mock_llm = MagicMock()
+        mock_llm.bind_tools.return_value = mock_llm
+        mock_llm.invoke.side_effect = [
+            AIMessage(content="compressed activity"),
+            AIMessage(content="final"),
+        ]
+        think = make_think_node(
+            mock_llm,
+            system_prompt="System",
+            agent_config=AgentConfig(
+                context_limit=100,
+                compress_aggressive_threshold=0.1,
+                compress_conservative_threshold=0.1,
+                compress_snapshot_enabled=False,
+            ),
+        )
+        state = AgentState(
+            messages=[
+                HumanMessage(content="inspect"),
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "read_file", "args": {}, "id": "c1"}],
+                ),
+                ToolMessage(content="x" * 1000, tool_call_id="c1", name="read_file"),
+            ],
+            project_context=str(tmp_path),
+            iteration_count=0,
+            sub_agent_results={},
+        )
+
+        update = think(state)
+
+        assert isinstance(update["messages"][0], RemoveMessage)
+        assert update["messages"][-1].content == "final"
 
 
 class TestRouteNode:

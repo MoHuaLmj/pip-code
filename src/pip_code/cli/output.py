@@ -7,7 +7,9 @@ from rich.rule import Rule
 from rich.theme import Theme
 from rich import box
 from prompt_toolkit import PromptSession
+from prompt_toolkit.shortcuts import CompleteStyle
 from prompt_toolkit.history import InMemoryHistory
+from pip_code.cli.slash_commands import SLASH_COMMANDS, SlashCommandCompleter
 
 pip_theme = Theme({
     "tool.name": "bold cyan",
@@ -28,7 +30,11 @@ pip_theme = Theme({
 class Console:
     def __init__(self):
         self._console = RichConsole(theme=pip_theme)
-        self._session = PromptSession(history=InMemoryHistory())
+        self._session = PromptSession(
+            history=InMemoryHistory(),
+            completer=SlashCommandCompleter(),
+            complete_while_typing=True,
+        )
 
     # ── basic output ──────────────────────────────────────────────
 
@@ -100,18 +106,8 @@ class Console:
         table = Table(box=box.SIMPLE, border_style="muted", pad_edge=False)
         table.add_column("Command", style="prompt", no_wrap=True)
         table.add_column("Description", style="dimmed")
-        table.add_row("/help", "Show this help")
-        table.add_row("/quit", "Exit Pip Code")
-        table.add_row("/clear", "Start a new session")
-        table.add_row("/compress", "Manually compress context")
-        table.add_row("/context", "Show detailed token breakdown")
-        table.add_row("/sessions", "Browse past sessions")
-        table.add_row("/resume <n>", "Resume a past session")
-        table.add_row("/fork <n>", "Fork a past session")
-        table.add_row("/permissions", "Show permission mode and recent intercepts")
-        table.add_row("/mode ask", "Confirm dangerous operations (default)")
-        table.add_row("/mode auto", "Deny rules only, rest auto-allowed")
-        table.add_row("/mode plan", "Read-only, writes/executes blocked")
+        for command in SLASH_COMMANDS:
+            table.add_row(command.display, command.description)
         self._console.print(table)
 
     # ── sessions ──────────────────────────────────────────────────
@@ -144,7 +140,10 @@ class Console:
         width = self._console.width - 4 if self._console.width else 76
         sep = Text("─" * width, style="dimmed")
         self._console.print(sep)
-        result = self._session.prompt(HTML(f"<bold>{message}</bold> "))
+        result = self._session.prompt(
+            HTML(f"<bold>{message}</bold> "),
+            complete_style=CompleteStyle.COLUMN,
+        )
         self._console.print(sep)
         return result
 

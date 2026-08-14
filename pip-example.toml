@@ -8,9 +8,34 @@ temperature = 0.0                # 采样温度
 shell_timeout = 120              # Shell 命令超时（秒）
 allowed_commands = ["*"]         # 允许的命令模式列表（"*" = 全部允许）
 
+[sandbox]
+enabled = true                   # Linux / WSL2 默认启用
+backend = "auto"                # auto | bubblewrap | landlock
+required = true                  # 无可用后端时拒绝启动，不静默降级
+mode = "workspace-write"        # read-only | workspace-write
+network_access = false           # 工具子进程默认断网，主进程 LLM 请求不受影响
+protect_git = true               # .git 对 shell 只读
+protect_pip_config = true        # .pip 对 shell 只读
+denied_read_patterns = [".env", ".env.*"]
+extra_read_paths = []
+extra_write_paths = []
+pass_env = ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ"]
+cpu_seconds = 120
+memory_mb = 2048
+max_processes = 128              # Landlock 回退使用 RLIMIT_NPROC
+max_open_files = 1024
+max_file_size_mb = 1024
+max_output_bytes = 10000000
+
 [agent]
 max_iterations = 50              # Agent 循环最大迭代次数
-context_compress_threshold = 80000  # 上下文压缩阈值（tokens）
+context_limit = 1000000          # 可省略，由模型能力注册表自动推断
+compress_conservative_threshold = 0.70
+compress_aggressive_threshold = 0.85
+sub_agent_model = "deepseek:deepseek-v4-flash"  # 可选：子 Agent 模型
+sub_agent_max_concurrency = 3
+sub_agent_max_depth = 1
+sub_agent_allowed_tools = ["read_file", "grep", "glob"]
 
 # Web 搜索 (免费，无需 API Key)
 [[mcp_servers]]

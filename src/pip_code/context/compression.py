@@ -1,22 +1,32 @@
+import json
 import logging
 from pathlib import Path
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    RemoveMessage,
+    ToolMessage,
+)
+from langgraph.graph.message import REMOVE_ALL_MESSAGES
+
+from pip_code.context.token_count import count_messages_tokens
 
 L0_TOOL_NAMES = {"context_status", "task_list"}
 ERROR_KEYWORDS = ("traceback", "error:", "exception", "failed")
 
 logger = logging.getLogger(__name__)
 
-L1_SUMMARIZE_PROMPT = """Summarize these conversation messages concisely. This summary will replace the original messages in the context window.
+L1_SUMMARIZE_PROMPT = """Summarize this tool activity concisely. The summary will replace the original tool-call blocks in the context window.
 
 Requirements:
 - Use first person ("I searched...", "I found...")
 - Preserve ALL file paths and line numbers (e.g. src/auth.py:42)
-- Preserve numbers and metrics (e.g. "3 matches", "131 passed")
+- Preserve tool names, important arguments, numbers, and metrics
 - Preserve the sequence of tool calls
-- Drop code body details — only record which files were read
+- Drop code body details; record which files were read and what was learned
 - Output MUST be under {max_chars} characters
 
 Messages:
@@ -24,92 +34,59 @@ Messages:
 """
 
 
-def classify_message(msg: BaseMessage) -> str:
-    """Classify a message as L0 (disposable), L1 (contextual), or L2 (critical).
-
-    Pure rule-based classifier — zero token cost.
-    """
-    # L2: Human messages are always critical
+def classify_message(msg: BaseMessage, l0_threshold: int = 500) -> str:
+    """Classify a message as L0 (disposable), L1 (contextual), or L2 (critical)."""
     if isinstance(msg, HumanMessage):
         return "L2"
 
-    # L2: AI text responses (no tool calls) are critical decisions
     if isinstance(msg, AIMessage):
-        if not (hasattr(msg, "tool_calls") and msg.tool_calls):
-            return "L2"
-        return "L1"
+        return "L1" if msg.tool_calls else "L2"
 
-    # Tool messages
     if isinstance(msg, ToolMessage):
         content = msg.content or ""
         tool_name = getattr(msg, "name", "") or ""
-
-        # L2: Errors are debugging lifelines
         if isinstance(content, str) and any(
-            kw in content.lower() for kw in ERROR_KEYWORDS
+            keyword in content.lower() for keyword in ERROR_KEYWORDS
         ):
             return "L2"
-
-        # L0: Status query tools
         if tool_name in L0_TOOL_NAMES:
             return "L0"
-
-        # L0: Large successful outputs
-        if isinstance(content, str) and len(content) > 500:
+        if isinstance(content, str) and len(content) > l0_threshold:
             return "L0"
-
-        # L1: Short successful outputs, search results
         return "L1"
 
-    # Default: unknown message type → L1 (conservative)
     return "L1"
 
 
+# Kept as a compatibility alias for existing callers.
 from pip_code.context.token_count import count_tokens as _estimate_tokens
 
 
 def compress_l0(msg: ToolMessage) -> str:
-    """Compress an L0 tool message to a single-line summary.
-
-    read_file('src/auth.py') -> [L0] read_file: 50 lines, ~2340 chars: "import os..."
-    """
+    """Compress an L0 tool result to a short, protocol-compatible payload."""
     tool_name = getattr(msg, "name", "unknown")
     content = msg.content or ""
+    if not isinstance(content, str):
+        content = json.dumps(content, ensure_ascii=False, default=str)
     lines = content.split("\n") if content else []
-    line_count = len(lines)
-    char_count = len(content)
-
-    first_line = ""
-    for line in lines:
-        stripped = line.strip()
-        if stripped:
-            first_line = stripped[:80]
-            break
-
+    first_line = next((line.strip()[:80] for line in lines if line.strip()), "")
     return (
-        f"[L0] {tool_name}: {line_count} lines, ~{char_count} chars"
+        f"[L0] {tool_name}: {len(lines)} lines, ~{len(content)} chars"
         + (f': "{first_line}..."' if first_line else "")
     )
 
 
-def auto_clean_l0(
-    messages: list,
-    l0_threshold: int = 500,
-) -> list:
-    """In-place L0 cleanup: compress ToolMessage outputs that exceed the threshold.
-
-    L1 and L2 messages pass through unchanged.
-    """
+def auto_clean_l0(messages: list, l0_threshold: int = 500) -> list:
+    """Trim L0 ToolMessages while retaining their IDs and call ordering."""
     cleaned = []
     for msg in messages:
-        tier = classify_message(msg)
-        if tier == "L0":
-            summary = compress_l0(msg)
+        if classify_message(msg, l0_threshold=l0_threshold) == "L0":
             cleaned.append(
                 ToolMessage(
-                    content=summary,
+                    content=compress_l0(msg),
                     tool_call_id=getattr(msg, "tool_call_id", ""),
                     name=getattr(msg, "name", "unknown"),
+                    id=getattr(msg, "id", None),
                 )
             )
         else:
@@ -117,59 +94,123 @@ def auto_clean_l0(
     return cleaned
 
 
+def _serialize_message(msg: BaseMessage, max_content_chars: int = 4000) -> str:
+    """Serialize tool metadata as well as content for faithful summarization."""
+    if isinstance(msg, AIMessage) and msg.tool_calls:
+        calls = [
+            {
+                "id": call.get("id", ""),
+                "name": call.get("name", "unknown"),
+                "args": call.get("args", {}),
+            }
+            for call in msg.tool_calls
+        ]
+        return f"AI tool calls: {json.dumps(calls, ensure_ascii=False, default=str)}"
+
+    content = msg.content or ""
+    if not isinstance(content, str):
+        content = json.dumps(content, ensure_ascii=False, default=str)
+    if len(content) > max_content_chars:
+        half = max_content_chars // 2
+        omitted = len(content) - max_content_chars
+        content = f"{content[:half]}\n...[truncated {omitted} chars]...\n{content[-half:]}"
+    if isinstance(msg, ToolMessage):
+        return (
+            f"Tool result name={getattr(msg, 'name', 'unknown')} "
+            f"call_id={getattr(msg, 'tool_call_id', '')}:\n{content}"
+        )
+    return f"{type(msg).__name__}: {content}"
+
+
 def compress_l1(
     messages: list,
     llm: BaseChatModel,
     max_output_chars: int = 3000,
 ) -> str:
-    """Compress L1 messages using LLM summarization."""
+    """Summarize a contiguous run of complete tool-call blocks."""
     if not messages:
         return ""
+    full_text = "\n".join(
+        f"[{index}] {_serialize_message(msg)}" for index, msg in enumerate(messages)
+    )
+    prompt = L1_SUMMARIZE_PROMPT.format(max_chars=max_output_chars, text=full_text)
+    response = llm.invoke([HumanMessage(content=prompt)])
+    summary = response.content if hasattr(response, "content") else str(response)
+    summary = str(summary)
+    if len(summary) > max_output_chars:
+        summary = summary[:max_output_chars] + "...[summary truncated]"
+    return f"[L1 summary] {summary}"
 
-    lines = []
-    for i, msg in enumerate(messages):
-        content = msg.content or ""
-        if isinstance(content, str):
-            lines.append(f"[{i}] {content[:500]}")
 
-    full_text = "\n".join(lines)
-    prompt = L1_SUMMARIZE_PROMPT.format(
-        max_chars=max_output_chars,
-        text=full_text,
+def fallback_sliding_window(messages: list, keep_recent: int = 8) -> list:
+    """Keep all L2 messages plus recent non-L2 messages."""
+    recent_non_l2 = []
+    for msg in reversed(messages):
+        if classify_message(msg) != "L2" and len(recent_non_l2) < keep_recent:
+            recent_non_l2.append(msg)
+    return [
+        msg
+        for msg in messages
+        if classify_message(msg) == "L2" or msg in recent_non_l2
+    ]
+
+
+def _split_protocol_blocks(messages: list[BaseMessage]) -> list[list[BaseMessage]]:
+    """Group each assistant tool call with its matching results."""
+    blocks: list[list[BaseMessage]] = []
+    index = 0
+    while index < len(messages):
+        msg = messages[index]
+        if isinstance(msg, AIMessage) and msg.tool_calls:
+            expected = {call.get("id", "") for call in msg.tool_calls if call.get("id")}
+            block = [msg]
+            index += 1
+            responded: set[str] = set()
+            while index < len(messages) and isinstance(messages[index], ToolMessage):
+                tool_msg = messages[index]
+                call_id = getattr(tool_msg, "tool_call_id", "")
+                if expected and call_id not in expected:
+                    break
+                block.append(tool_msg)
+                responded.add(call_id)
+                index += 1
+                if expected and responded >= expected:
+                    break
+            blocks.append(block)
+            continue
+        blocks.append([msg])
+        index += 1
+    return blocks
+
+
+def _is_critical_block(block: list[BaseMessage]) -> bool:
+    if len(block) == 1 and not isinstance(block[0], ToolMessage):
+        return classify_message(block[0]) == "L2"
+    return any(
+        classify_message(msg) == "L2" for msg in block if isinstance(msg, ToolMessage)
     )
 
-    try:
-        response = llm.invoke([HumanMessage(content=prompt)])
-        summary = response.content if hasattr(response, "content") else str(response)
-        return f"[L1 summary] {summary}"
-    except Exception as e:
-        logger.warning(f"L1 LLM summarization failed: {e}, falling back to sliding window")
-        return "[L1 summary] (summarization failed — recent items preserved)"
 
-
-def fallback_sliding_window(
-    messages: list,
-    keep_recent: int = 8,
-) -> list:
-    """Fallback: keep all L2 messages plus the most recent non-L2 messages."""
-    l2_messages = []
-    non_l2_recent = []
-
-    for msg in reversed(messages):
-        tier = classify_message(msg)
-        if tier == "L2":
-            l2_messages.append(msg)
-        elif len(non_l2_recent) < keep_recent:
-            non_l2_recent.append(msg)
-
-    result = []
+def _deterministic_activity_summary(
+    messages: list[BaseMessage], l0_threshold: int
+) -> str:
+    lines = []
     for msg in messages:
-        if classify_message(msg) == "L2":
-            result.append(msg)
-        elif msg in non_l2_recent:
-            result.append(msg)
+        if isinstance(msg, AIMessage) and msg.tool_calls:
+            for call in msg.tool_calls:
+                args = json.dumps(call.get("args", {}), ensure_ascii=False, default=str)
+                lines.append(f"- called {call.get('name', 'unknown')} with {args}")
+        elif isinstance(msg, ToolMessage):
+            if classify_message(msg, l0_threshold=l0_threshold) == "L0":
+                lines.append(f"  result: {compress_l0(msg)}")
+            else:
+                lines.append(f"  result: {_serialize_message(msg, max_content_chars=800)}")
+    return "[Compressed tool activity]\n" + "\n".join(lines)
 
-    return result
+
+def replacement_messages(messages: list[BaseMessage]) -> list[BaseMessage]:
+    """Build an add_messages update that atomically replaces graph history."""
+    return [RemoveMessage(id=REMOVE_ALL_MESSAGES), *messages]
 
 
 def compress_messages(
@@ -180,60 +221,69 @@ def compress_messages(
     snapshot_dir: Path | None = None,
     l0_threshold: int = 500,
 ) -> tuple[list, str]:
-    """Main entry point: layered compression of messages."""
-    total_tokens = sum(_estimate_tokens(m.content or "") for m in messages)
+    """Compress complete protocol blocks while preserving critical decisions."""
+    total_tokens = count_messages_tokens(messages)
     usage_pct = total_tokens / context_limit if context_limit > 0 else 0
-
     if usage_pct < threshold_pct:
         return list(messages), f"no compression needed ({usage_pct:.1%} < {threshold_pct:.0%})"
 
     l0_count = 0
-    l1_msgs = []
-    l2_msgs = []
-    compressed = []
-    discarded_l0 = []
-    discarded_l1 = []
+    l2_count = 0
+    compressed: list[BaseMessage] = []
+    discarded_l0: list[BaseMessage] = []
+    discarded_l1: list[BaseMessage] = []
+    pending_activity: list[BaseMessage] = []
 
-    for msg in messages:
-        tier = classify_message(msg)
-        if tier == "L2":
-            l2_msgs.append(msg)
-            compressed.append(msg)
-        elif tier == "L0":
-            l0_count += 1
-            summary = compress_l0(msg)
-            compressed.append(
-                ToolMessage(
-                    content=summary,
-                    tool_call_id=getattr(msg, "tool_call_id", ""),
-                    name=getattr(msg, "name", "unknown"),
-                )
+    def flush_activity() -> None:
+        nonlocal pending_activity
+        if not pending_activity:
+            return
+        try:
+            summary = (
+                compress_l1(pending_activity, llm)
+                if llm is not None
+                else _deterministic_activity_summary(pending_activity, l0_threshold)
             )
-            discarded_l0.append(msg)
-        else:  # L1
-            l1_msgs.append(msg)
+            compressed.append(AIMessage(content=summary))
+            discarded_l1.extend(pending_activity)
+        except Exception as exc:
+            logger.warning("L1 summarization failed; preserving recent protocol blocks: %s", exc)
+            for recent_block in _split_protocol_blocks(pending_activity)[-8:]:
+                compressed.extend(recent_block)
+        pending_activity = []
 
-    # L1: summarize via LLM if available
-    if l1_msgs:
-        if llm is not None:
-            l1_summary = compress_l1(l1_msgs, llm)
-            l1_msg = ToolMessage(
-                content=l1_summary,
-                tool_call_id="",
-                name="compression",
-            )
-            compressed.append(l1_msg)
-            discarded_l1 = l1_msgs
-        else:
-            compressed.extend(l1_msgs)
+    for block in _split_protocol_blocks(messages):
+        if len(block) == 1 and isinstance(block[0], ToolMessage):
+            flush_activity()
+            orphan = block[0]
+            if classify_message(orphan, l0_threshold) == "L0":
+                recovered = compress_l0(orphan)
+                l0_count += 1
+                discarded_l0.append(orphan)
+            else:
+                recovered = _serialize_message(orphan, max_content_chars=1200)
+            compressed.append(AIMessage(content=f"[Recovered tool result] {recovered}"))
+            discarded_l1.append(orphan)
+            continue
 
-    # Safety: if compressed still exceeds 95% of limit
-    compressed_tokens = sum(_estimate_tokens(m.content or "") for m in compressed)
+        if _is_critical_block(block):
+            flush_activity()
+            compressed.extend(block)
+            l2_count += len(block)
+            continue
+
+        pending_activity.extend(block)
+        for msg in block:
+            if isinstance(msg, ToolMessage) and classify_message(msg, l0_threshold) == "L0":
+                l0_count += 1
+                discarded_l0.append(msg)
+    flush_activity()
+
+    compressed_tokens = count_messages_tokens(compressed)
     if compressed_tokens > context_limit * 0.95:
-        logger.warning(
-            f"Compressed context still at {compressed_tokens}/{context_limit} tokens"
-        )
+        logger.warning("Compressed context still at %s/%s tokens", compressed_tokens, context_limit)
         compressed = fallback_sliding_window(compressed, keep_recent=8)
+        compressed_tokens = count_messages_tokens(compressed)
 
     snapshot_note = ""
     if snapshot_dir and (discarded_l0 or discarded_l1):
@@ -244,16 +294,15 @@ def compress_messages(
                 snapshot_dir, discarded_l0, discarded_l1
             )
             snapshot_note = f"\n  snapshot: {snapshot_path}"
-        except Exception as e:
-            logger.warning(f"Failed to write compression snapshot: {e}")
+        except Exception as exc:
+            logger.warning("Failed to write compression snapshot: %s", exc)
             snapshot_note = "\n  snapshot: (write failed)"
 
     log = (
         f"compression: {usage_pct:.0%} → {compressed_tokens/context_limit:.0%}"
         f"  |  L0: {l0_count}msgs trimmed"
         f"  |  L1: {len(discarded_l1)}msgs → summary"
-        f"  |  L2: {len(l2_msgs)}msgs preserved"
+        f"  |  L2: {l2_count}msgs preserved"
         f"{snapshot_note}"
     )
-
     return compressed, log

@@ -10,10 +10,12 @@ dependencies = [
     "langchain-anthropic>=0.3.0",
     "langchain-openai>=0.3.0",
     "langchain-deepseek>=1.0.0",
+    "langgraph-checkpoint-sqlite>=3.0.0",
     "rich>=13.0.0",
     "prompt-toolkit>=3.0.0",
     "pydantic>=2.0.0",
     "langchain-mcp-adapters>=0.2.0",
+    "mcp>=1.24.0,<2.0.0",
 ]
 
 [project.optional-dependencies]
@@ -24,7 +26,7 @@ dev = [
 ]
 
 [project.scripts]
-pip = "pip_code.main:main"
+pip-code = "pip_code.main:main"
 
 [build-system]
 requires = ["hatchling"]

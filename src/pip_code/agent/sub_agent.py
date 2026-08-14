@@ -1,9 +1,9 @@
 from langgraph.graph import StateGraph, END
-from langgraph.prebuilt import ToolNode
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
 from langchain_core.messages import SystemMessage, BaseMessage
 from pip_code.agent.state import AgentState
+from pip_code.agent.nodes import make_tools_node_with_hooks
 
 SUB_AGENT_SYSTEM_PROMPT = """You are a focused sub-agent. Your ONLY job is to complete the task below.
 - Do not ask questions. Do not explain what you're doing.
@@ -47,6 +47,8 @@ def create_sub_agent_graph(
     task: str,
     tools: list[BaseTool],
     max_iterations: int = 15,
+    hook_mgr=None,
+    perm_mgr=None,
 ):
     workflow = StateGraph(AgentState)
     system_prompt = SUB_AGENT_SYSTEM_PROMPT.format(task=task)
@@ -55,7 +57,10 @@ def create_sub_agent_graph(
 
     workflow.add_node("think", think)
     if tools:
-        workflow.add_node("tools", ToolNode(tools))
+        workflow.add_node(
+            "tools",
+            make_tools_node_with_hooks(tools, hook_mgr=hook_mgr, perm_mgr=perm_mgr),
+        )
 
     workflow.set_entry_point("think")
 

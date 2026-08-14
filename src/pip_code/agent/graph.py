@@ -6,6 +6,7 @@ from langchain_core.tools import BaseTool
 from pip_code.agent.state import AgentState
 from pip_code.agent.nodes import make_think_node, make_route_node, make_tools_node_with_hooks
 from pip_code.config.model import AgentConfig
+from pip_code.agent.delegation import DelegationPolicy
 
 
 def create_agent_graph(
@@ -17,14 +18,25 @@ def create_agent_graph(
     hook_mgr=None,
     agent_config: AgentConfig | None = None,
     perm_mgr=None,
+    delegation_policy: DelegationPolicy | None = None,
+    base_context_tokens: int = 0,
 ):
     workflow = StateGraph(AgentState)
 
-    think = make_think_node(llm, system_prompt, tools if tools else None, agent_config)
+    think = make_think_node(
+        llm,
+        system_prompt,
+        tools if tools else None,
+        agent_config,
+        delegation_policy=delegation_policy,
+        base_context_tokens=base_context_tokens,
+    )
 
     workflow.add_node("think", think)
     if tools:
-        tools_node = make_tools_node_with_hooks(tools, hook_mgr, perm_mgr)
+        tools_node = make_tools_node_with_hooks(
+            tools, hook_mgr, perm_mgr, delegation_policy=delegation_policy
+        )
         workflow.add_node("tools", tools_node)
 
     workflow.set_entry_point("think")

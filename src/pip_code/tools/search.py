@@ -1,6 +1,7 @@
 from pathlib import Path
 import fnmatch
 from langchain_core.tools import tool
+from pip_code.tools.path_guard import guard_path
 
 IGNORE_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv"}
 
@@ -21,7 +22,10 @@ def grep(pattern: str, path: str = ".", include: str = "*") -> str:
         path: Directory or file to search in.
         include: Glob pattern filter for files (e.g., "*.py").
     """
-    root = Path(path).resolve()
+    root, denied = guard_path(path)
+    if denied:
+        return denied
+    assert root is not None
     if not root.exists():
         return f"Error: path not found: {path}"
     files = [root] if root.is_file() else sorted(root.rglob("*"))
@@ -56,7 +60,10 @@ def glob(pattern: str, path: str = ".") -> str:
         pattern: Glob pattern (e.g., "*.py", "src/**/*.ts").
         path: Base directory to search from.
     """
-    root = Path(path).resolve()
+    root, denied = guard_path(path)
+    if denied:
+        return denied
+    assert root is not None
     if not root.exists():
         return f"Error: path not found: {path}"
     matches = []

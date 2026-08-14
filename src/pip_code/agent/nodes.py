@@ -1,11 +1,13 @@
-import time
 import logging
+import time
 from pathlib import Path
 from langchain_core.messages import SystemMessage, BaseMessage, ToolMessage
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
 from pip_code.agent.state import AgentState
+from pip_code.agent.delegation import DelegationPolicy
 from pip_code.config.model import AgentConfig
+from pip_code.context.token_count import count_messages_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -59,25 +61,35 @@ def make_think_node(
     system_prompt: str,
     tools: list[BaseTool] | None = None,
     agent_config: AgentConfig | None = None,
+    delegation_policy: DelegationPolicy | None = None,
+    base_context_tokens: int = 0,
 ):
     llm_with_tools = llm.bind_tools(tools) if tools else llm
     cfg = agent_config or AgentConfig()
 
-    snapshot_dir = None
-    if cfg.compress_snapshot_enabled:
-        snapshot_dir = Path(".pip/compression_snapshots")
+    policy = delegation_policy or DelegationPolicy(
+        context_limit=cfg.context_limit,
+        base_tokens=base_context_tokens,
+    )
 
     def think(state: AgentState) -> dict:
         from pip_code.context.compression import (
-            _estimate_tokens,
             compress_messages,
             auto_clean_l0,
+            replacement_messages,
         )
 
         full_prompt = f"{system_prompt}\nProject context: {state['project_context']}"
         messages = list(state["messages"])
-        total_tokens = sum(_estimate_tokens(m.content or "") for m in messages)
+        decision = policy.evaluate(messages)
+        full_prompt = f"{full_prompt}\n\n{decision.prompt_directive()}"
+        total_tokens = base_context_tokens + count_messages_tokens(messages)
         pct = total_tokens / cfg.context_limit if cfg.context_limit > 0 else 0
+
+        snapshot_dir = None
+        if cfg.compress_snapshot_enabled:
+            project_root = Path(state["project_context"] or ".")
+            snapshot_dir = project_root / ".pip" / "compression_snapshots"
 
         if pct >= cfg.compress_aggressive_threshold:
             # Aggressive: full layered compression
@@ -93,6 +105,8 @@ def make_think_node(
             compressed.insert(0, SystemMessage(content=full_prompt))
             compressed = _repair_messages(compressed)
             response = llm_with_tools.invoke(compressed)
+            persisted = [msg for msg in compressed if not isinstance(msg, SystemMessage)]
+            message_update = replacement_messages([*persisted, response])
 
         elif pct >= cfg.compress_conservative_threshold:
             # Conservative: L0 cleanup + warning
@@ -107,15 +121,18 @@ def make_think_node(
             )
             cleaned = _repair_messages(cleaned)
             response = llm_with_tools.invoke(cleaned)
+            persisted = [msg for msg in cleaned if not isinstance(msg, SystemMessage)]
+            message_update = replacement_messages([*persisted, response])
 
         else:
             # Normal mode
             full_messages = [SystemMessage(content=full_prompt), *messages]
             full_messages = _repair_messages(full_messages)
             response = llm_with_tools.invoke(full_messages)
+            message_update = [response]
 
         return {
-            "messages": [response],
+            "messages": message_update,
             "iteration_count": state["iteration_count"] + 1,
         }
 
@@ -131,13 +148,41 @@ def make_route_node(state: AgentState, max_iterations: int = 50) -> str:
     return "__end__"
 
 
-def make_tools_node_with_hooks(tools, hook_mgr=None, perm_mgr=None):
+def make_tools_node_with_hooks(
+    tools,
+    hook_mgr=None,
+    perm_mgr=None,
+    delegation_policy: DelegationPolicy | None = None,
+):
     from langgraph.prebuilt import ToolNode
     tool_node = ToolNode(tools)
+
+    def blocked_batch(tool_calls, reason: str):
+        """A provider requires one ToolMessage for every call in the AI batch."""
+        return {
+            "messages": [
+                ToolMessage(
+                    content=reason,
+                    tool_call_id=tc.get("id", ""),
+                    name=tc.get("name", "unknown"),
+                )
+                for tc in tool_calls
+            ]
+        }
 
     def execute_tools(state):
         last_msg = state["messages"][-1]
         has_tool_calls = hasattr(last_msg, "tool_calls") and last_msg.tool_calls
+
+        if has_tool_calls and delegation_policy is not None:
+            tool_names = [tc.get("name", "unknown") for tc in last_msg.tool_calls]
+            if delegation_policy.blocks_direct_calls(state["messages"], tool_names):
+                decision = delegation_policy.evaluate(state["messages"])
+                return blocked_batch(
+                    last_msg.tool_calls,
+                    "Delegation policy blocked this direct tool batch: "
+                    f"{decision.reason}. Use spawn_agent for isolated read/search work.",
+                )
 
         if hook_mgr and has_tool_calls:
             for tc in last_msg.tool_calls:
@@ -149,13 +194,9 @@ def make_tools_node_with_hooks(tools, hook_mgr=None, perm_mgr=None):
                     "tool_args": tool_args,
                 })
                 if not result.continue_:
-                    return {
-                        "messages": [ToolMessage(
-                            content=f"Hook blocked: {result.reason}",
-                            tool_call_id=tc.get("id", ""),
-                            name=tool_name,
-                        )],
-                    }
+                    return blocked_batch(
+                        last_msg.tool_calls, f"Hook blocked tool batch: {result.reason}"
+                    )
 
         # Permission check
         if perm_mgr is not None and has_tool_calls:
@@ -174,13 +215,10 @@ def make_tools_node_with_hooks(tools, hook_mgr=None, perm_mgr=None):
 
                 if result is not None:
                     if result.action == "deny":
-                        return {
-                            "messages": [ToolMessage(
-                                content=f"Permission denied: {result.reason}",
-                                tool_call_id=tc.get("id", ""),
-                                name=tool_name,
-                            )],
-                        }
+                        return blocked_batch(
+                            last_msg.tool_calls,
+                            f"Permission denied for tool batch: {result.reason}",
+                        )
                     elif result.action == "ask":
                         from pip_code.cli.permissions_ui import confirm_dialog
 
@@ -198,13 +236,10 @@ def make_tools_node_with_hooks(tools, hook_mgr=None, perm_mgr=None):
                             perm_mgr.write_rule(tool_name, pattern, "deny")
 
                         if choice in ("deny_once", "deny_always_this"):
-                            return {
-                                "messages": [ToolMessage(
-                                    content=f"Permission denied by user (choice: {choice})",
-                                    tool_call_id=tc.get("id", ""),
-                                    name=tool_name,
-                                )],
-                            }
+                            return blocked_batch(
+                                last_msg.tool_calls,
+                                f"Permission denied by user (choice: {choice})",
+                            )
 
         start_time = time.time()
         state_result = tool_node.invoke(state)

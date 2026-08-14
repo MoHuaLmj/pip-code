@@ -3,7 +3,7 @@
 An open-source Claude Code alternative — an interactive CLI coding agent built with LangChain and LangGraph.
 
 ```bash
-pip "Refactor the auth module to use JWT"
+pip-code "Refactor the auth module to use JWT"
 ```
 
 ---
@@ -13,9 +13,10 @@ pip "Refactor the auth module to use JWT"
 - **Think → Route → Tools Agent loop** powered by LangGraph StateGraph with automatic checkpointing
 - **16+ built-in tools**: file read/write/edit (exact string replacement), shell execution with dangerous command detection (9 patterns), literal grep and glob search, task tracking (SQLite), persistent memory (Markdown + YAML frontmatter), sub-agent spawning, context monitoring, and skill loading
 - **Multi-provider LLM support**: Anthropic, OpenAI, DeepSeek — switch via a single config line
-- **Layered context compression**: L0/L1/L2 rule-based classifier (zero token cost) with L1 LLM summarization, sliding-window fallback, and snapshot persistence
-- **Sub-agent delegation**: spawn isolated agents for heavy tool work — keeps the main context lean
+- **Protocol-safe layered context compression**: L0/L1/L2 classification over complete tool-call blocks, persistent checkpoint replacement, L1 summarization, fallback, and snapshots
+- **Cost-aware sub-agent delegation**: deterministic DIRECT/PREFER/REQUIRE policy, live graph-state context metrics, selectable child models, price estimates, and bounded isolated execution
 - **Security & permissions**: built-in dangerous command deny (9 patterns), sensitive file protection, three danger levels (dangerous/sensitive/safe), three modes (ask/auto/plan), interactive arrow-key confirmation dialog, persistent user rules
+- **OS-enforced sandbox**: Bubblewrap mount/PID/user/IPC/network namespaces on Linux/WSL2, automatic Landlock + seccomp fallback, workspace-only writes, secret masking, resource/output limits, and fail-closed startup
 - **MCP integration**: connect external tools via Model Context Protocol (stdio), with async-to-sync wrapping and error augmentation
 - **Hook system**: 5 lifecycle events (SessionStart/Stop, Pre/PostToolUse, UserPromptSubmit) with shell commands and JSON flow control
 - **Skills system**: pluggable skill directories with YAML frontmatter — load at runtime to override agent behavior
@@ -23,17 +24,22 @@ pip "Refactor the auth module to use JWT"
 - **`/context` command**: detailed token breakdown by category (System, Tools, Messages, Memory, Snapshots) with Rich tables and colored progress bars
 - **Per-turn status line**: context usage percentage + token count + message count, color-coded
 - **Rich terminal UI**: custom theme, Markdown rendering, emoji tool icons, prompt_toolkit input with history
+- **Slash command suggestions**: type `/` to open a command menu with descriptions, prefix filtering, and Tab/arrow-key selection
 
 ---
 
 ## Installation
 
-**Requirements**: Python 3.11+, [uv](https://docs.astral.sh/uv/)
+**Requirements**: Python 3.11+, [uv](https://docs.astral.sh/uv/), Linux or WSL2. Bubblewrap is recommended; Linux 5.13+ Landlock is used as the automatic fallback.
 
 ```bash
 git clone https://github.com/your-org/pip-code.git
 cd pip-code
-uv pip install -e ".[dev]"
+sudo apt-get install bubblewrap  # Ubuntu / Debian / WSL2
+uv tool install --editable .
+
+# Optional: create the project environment with development dependencies
+uv sync --extra dev
 ```
 
 Set your API key:
@@ -55,19 +61,24 @@ export DEEPSEEK_API_KEY=sk-...
 
 ```bash
 # Interactive REPL mode
-pip
+pip-code
 
 # Single-shot mode
-pip "What does this project do?"
+pip-code "What does this project do?"
 
 # Read prompt from file
-pip --file instructions.txt
+pip-code --file instructions.txt
 
 # Specify a different project directory
-pip --project /path/to/another/project
+pip-code --project /path/to/another/project
+
+# Check the active sandbox backend and host capabilities
+pip-code --sandbox-doctor
 ```
 
 ### REPL Commands
+
+Type `/` to show available commands. Continue typing to filter, then use Tab or the arrow keys to select a suggestion.
 
 | Command | Description |
 |---------|-------------|
@@ -104,10 +115,26 @@ temperature = 0.0
 [tools]
 shell_timeout = 120
 
+[sandbox]
+enabled = true
+backend = "auto"             # auto | bubblewrap | landlock
+required = true               # fail closed when no backend is usable
+mode = "workspace-write"     # read-only | workspace-write
+network_access = false
+protect_git = true
+protect_pip_config = true
+cpu_seconds = 120
+memory_mb = 2048
+max_output_bytes = 10000000
+
 [agent]
 max_iterations = 50
-context_limit = 128000
+context_limit = 128000          # omit to infer from the model registry
 permissions_mode = "ask"    # ask | auto | plan
+sub_agent_model = "openai:gpt-5-mini"  # optional cheaper child model
+sub_agent_max_concurrency = 3
+sub_agent_max_depth = 1
+sub_agent_allowed_tools = ["read_file", "grep", "glob"]
 
 # MCP servers
 [[mcp_servers]]
@@ -142,7 +169,7 @@ See [docs/PIP_CODE_FEATURES.md](docs/PIP_CODE_FEATURES.md) for a detailed breakd
 python -m pytest tests/ -v
 ```
 
-119 tests across all modules: config, tools, agent, context, session, CLI, and integration.
+230 tests across config, tools, agent, context, session, CLI, integration, and real Bubblewrap/Landlock isolation.
 
 ---
 
@@ -155,6 +182,7 @@ src/pip_code/
 ├── agent/               # StateGraph, nodes, prompts, sub-agent
 ├── tools/               # 16+ tools (file, shell, search, task, memory, spawn, skills, context)
 ├── context/             # Compression, memory, skills, MCP, hooks, permissions, token count
+├── sandbox/             # Policy, Bubblewrap runner, Landlock/seccomp helper
 ├── session/             # SQLite checkpoint + session manager
 └── cli/                 # Rich console, REPL, context command, permissions UI
 ```

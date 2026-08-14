@@ -1,5 +1,6 @@
-"""Pluggable token counting with tiktoken + char-weighted fallback."""
+"""Pluggable token counting for text, messages, and tool schemas."""
 
+import json
 from typing import Callable
 
 # ── optional tiktoken ──────────────────────────────────────────────
@@ -75,3 +76,40 @@ def count_tokens(text: str, model_name: str = "") -> int:
         except Exception:
             pass
     return estimate_tokens(text)
+
+
+def _as_text(value) -> str:
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except Exception:
+        return str(value)
+
+
+def count_message_tokens(message, model_name: str = "") -> int:
+    """Count content plus tool-call and provider reasoning metadata."""
+    parts = [_as_text(getattr(message, "content", "") or "")]
+    tool_calls = getattr(message, "tool_calls", None)
+    if tool_calls:
+        parts.append(_as_text(tool_calls))
+    additional = getattr(message, "additional_kwargs", {}) or {}
+    if additional.get("reasoning_content"):
+        parts.append(_as_text(additional["reasoning_content"]))
+    return count_tokens("\n".join(parts), model_name=model_name)
+
+
+def count_messages_tokens(messages: list, model_name: str = "") -> int:
+    return sum(count_message_tokens(message, model_name) for message in messages)
+
+
+def estimate_tool_schema_tokens(tool, model_name: str = "") -> int:
+    parts = [getattr(tool, "name", ""), getattr(tool, "description", "") or ""]
+    schema = getattr(tool, "tool_call_schema", None) or getattr(tool, "args_schema", None)
+    if schema is not None:
+        try:
+            schema_value = schema if isinstance(schema, dict) else schema.model_json_schema()
+            parts.append(json.dumps(schema_value, ensure_ascii=False))
+        except Exception:
+            pass
+    return count_tokens(" ".join(parts), model_name=model_name)

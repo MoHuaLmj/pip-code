@@ -2,8 +2,10 @@ import json
 import os
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
 from pip_code.config.model import HookConfig, HooksConfig
+from pip_code.sandbox.runner import SandboxRunner
 
 
 @dataclass
@@ -51,10 +53,12 @@ class HookManager:
         hooks_config: HooksConfig,
         project_root: str = "",
         thread_id: str = "",
+        sandbox_runner: SandboxRunner | None = None,
     ):
         self.config = hooks_config
         self.project_root = project_root
         self.thread_id = thread_id
+        self.sandbox_runner = sandbox_runner
 
     def run(self, event: str, context: dict | None = None) -> HookResult:
         hook = _get_hook_config(self.config, event)
@@ -65,16 +69,29 @@ class HookManager:
         env = _build_env(event, ctx, self.project_root, self.thread_id)
 
         try:
-            proc = subprocess.run(
-                hook.command,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=hook.timeout,
-                env=env,
-                executable="/bin/bash",
-            )
-            stdout = proc.stdout.strip()
+            if self.sandbox_runner is not None:
+                sandbox_result = self.sandbox_runner.run(
+                    ["/bin/bash", "-c", hook.command],
+                    timeout=hook.timeout,
+                    cwd=Path(self.project_root) if self.project_root else None,
+                    extra_env={
+                        key: value for key, value in env.items() if key.startswith("PIP_")
+                    },
+                )
+                if sandbox_result.timed_out:
+                    raise subprocess.TimeoutExpired(hook.command, hook.timeout)
+                stdout = sandbox_result.stdout.strip()
+            else:
+                proc = subprocess.run(
+                    hook.command,
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=hook.timeout,
+                    env=env,
+                    executable="/bin/bash",
+                )
+                stdout = proc.stdout.strip()
             if not stdout:
                 return HookResult()
             try:

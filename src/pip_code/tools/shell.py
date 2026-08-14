@@ -1,6 +1,8 @@
 import subprocess
 import re
+from pathlib import Path
 from langchain_core.tools import tool
+from pip_code.sandbox.runner import SandboxRunner
 
 DANGEROUS_PATTERNS = [
     r"rm\s+(-[rRf]+\s+)*/",
@@ -13,6 +15,13 @@ DANGEROUS_PATTERNS = [
     r"\breboot\b",
     r"sudo\s+rm",
 ]
+
+_sandbox_runner: SandboxRunner | None = None
+
+
+def set_sandbox_runner(runner: SandboxRunner | None) -> None:
+    global _sandbox_runner
+    _sandbox_runner = runner
 
 
 def _is_dangerous(command: str) -> bool:
@@ -38,6 +47,25 @@ def shell(command: str, timeout: int = 120, background: bool = False, force: boo
             "allowed_commands in pip.toml."
         )
     try:
+        if background and _sandbox_runner is not None:
+            return "Error: background commands are disabled while sandboxing is active."
+        if _sandbox_runner is not None:
+            result = _sandbox_runner.run(
+                ["/bin/bash", "-c", command],
+                timeout=timeout,
+                cwd=_sandbox_runner.policy.project_root,
+            )
+            if result.timed_out:
+                return f"Error: command timed out (timeout={timeout}s): {command}"
+            parts = []
+            if result.stdout:
+                parts.append(result.stdout.rstrip())
+            if result.stderr:
+                parts.append(f"[stderr]\n{result.stderr.rstrip()}")
+            if result.truncated:
+                parts.append("[output truncated by sandbox]")
+            parts.append(f"[exit code: {result.returncode}]")
+            return "\n".join(parts)
         result = subprocess.run(
             command, shell=True, capture_output=True, text=True,
             timeout=timeout, executable="/bin/bash",

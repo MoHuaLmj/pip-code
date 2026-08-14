@@ -1,13 +1,17 @@
 """Token breakdown logic for /context command and per-turn status line."""
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
 
 from rich.table import Table
 from rich.text import Text
 
-from pip_code.context.token_count import count_tokens
+from pip_code.context.token_count import (
+    count_message_tokens,
+    count_messages_tokens,
+    count_tokens,
+    estimate_tool_schema_tokens,
+)
 
 
 @dataclass
@@ -21,7 +25,7 @@ class ContextStats:
 
 def get_context_stats(messages: list, context_limit: int) -> ContextStats:
     """Compute context usage stats from a message list."""
-    total = sum(count_tokens(m.content or "") for m in messages)
+    total = count_messages_tokens(messages)
     pct = (total / context_limit * 100) if context_limit > 0 else 0.0
     return ContextStats(
         total_tokens=total,
@@ -33,13 +37,7 @@ def get_context_stats(messages: list, context_limit: int) -> ContextStats:
 
 def _estimate_tool_schema_tokens(tool) -> int:
     """Estimate tokens consumed by a single tool's JSON Schema."""
-    parts = [tool.name, tool.description or ""]
-    if hasattr(tool, 'args_schema') and tool.args_schema is not None:
-        try:
-            parts.append(json.dumps(tool.args_schema.model_json_schema()))
-        except Exception:
-            pass
-    return count_tokens(" ".join(parts))
+    return estimate_tool_schema_tokens(tool)
 
 
 def _format_tokens(n: int) -> str:
@@ -99,7 +97,7 @@ def build_context_table(
 
     for msg in messages:
         content = msg.content or ""
-        t = count_tokens(content)
+        t = count_message_tokens(msg)
         if isinstance(msg, HumanMessage):
             human_count += 1
             human_tokens += t

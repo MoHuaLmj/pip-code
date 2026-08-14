@@ -5,8 +5,9 @@ from pathlib import Path
 from pip_code.config.loader import load_config
 from pip_code.tools.registry import ToolRegistry
 from pip_code.tools.file import read_file_tool, write_file_tool, edit_file_tool
-from pip_code.tools.shell import shell_tool
+from pip_code.tools.shell import set_sandbox_runner, shell_tool
 from pip_code.tools.search import grep_tool, glob_tool
+from pip_code.tools.path_guard import configure_path_guard
 from pip_code.tools.task import TaskManager, set_task_manager, task_create_tool, task_update_tool, task_list_tool
 from pip_code.context.memory import MemoryManager
 from pip_code.tools.memory import (
@@ -15,7 +16,7 @@ from pip_code.tools.memory import (
     memory_search_tool, memory_delete_tool,
 )
 from pip_code.tools.spawn import set_spawn_context, spawn_agent_tool
-from pip_code.tools.context_status import context_status_tool
+from pip_code.tools.context_status import make_context_status_tool
 from pip_code.context.hook import HookManager
 from pip_code.context.permissions import PermissionManager
 from pip_code.context.skills import SkillManager
@@ -25,8 +26,12 @@ from pip_code.context.loader import load_pip_md, generate_directory_tree
 from pip_code.agent.state import AgentState
 from pip_code.agent.prompt import build_system_prompt
 from pip_code.agent.graph import create_agent_graph
+from pip_code.agent.delegation import DelegationPolicy
+from pip_code.context.model_registry import ModelRegistry, parse_model_reference
+from pip_code.context.token_count import count_tokens, estimate_tool_schema_tokens
 from pip_code.session.checkpoint import create_checkpointer
 from pip_code.session.manager import SessionManager
+from pip_code.sandbox.runner import SandboxError, SandboxRunner
 from pip_code.cli.output import Console
 from pip_code.cli.repl import run_repl, run_single_shot
 
@@ -105,6 +110,11 @@ def main():
     parser.add_argument("--file", "-f", type=str, default=None, help="Read prompt from file")
     parser.add_argument("--project", "-p", type=str, default=".", help="Project root directory")
     parser.add_argument("--config", "-c", type=str, default=None, help="Path to config file")
+    parser.add_argument(
+        "--sandbox-doctor",
+        action="store_true",
+        help="Probe Bubblewrap/Landlock support and exit",
+    )
     args = parser.parse_args()
 
     project_root = Path(args.project).resolve()
@@ -114,11 +124,35 @@ def main():
     user_config = Path(args.config) if args.config else user_config_path
     config = load_config(project_root, user_config_path=user_config)
 
+    sandbox_config = config.sandbox
+    if args.sandbox_doctor:
+        sandbox_config = sandbox_config.model_copy(update={"required": False})
+    try:
+        sandbox_runner = SandboxRunner.create(project_root, sandbox_config)
+    except SandboxError as exc:
+        parser.error(
+            f"sandbox setup failed: {exc}. Run --sandbox-doctor for details or "
+            "set [sandbox] enabled = false to opt out explicitly."
+        )
+    if args.sandbox_doctor:
+        print(sandbox_runner.doctor_report())
+        return
+
+    active_sandbox = sandbox_runner if config.sandbox.enabled else None
+    set_sandbox_runner(active_sandbox)
+    configure_path_guard(sandbox_runner.policy if config.sandbox.enabled else None)
+
+    model_registry = ModelRegistry()
+    main_profile = model_registry.resolve(config.model.provider, config.model.model)
+    if "context_limit" not in config.agent.model_fields_set:
+        config.agent.context_limit = main_profile.context_window
+
     # Hook manager
     hook_mgr = HookManager(
         config.hooks,
         project_root=str(project_root),
         thread_id="",
+        sandbox_runner=active_sandbox,
     )
 
     # Context
@@ -141,7 +175,6 @@ def main():
     registry.register(memory_search_tool, ["memory"])
     registry.register(memory_delete_tool, ["memory"])
     registry.register(spawn_agent_tool, ["agent"])
-    registry.register(context_status_tool, ["agent"])
     registry.register(skill_load_tool, ["skill"])
     registry.register(skill_list_tool, ["skill"])
 
@@ -159,7 +192,11 @@ def main():
     set_skill_manager(skill_manager)
 
     # MCP servers
-    mcp_manager = MCPManager(config.mcp_servers)
+    mcp_manager = MCPManager(
+        config.mcp_servers,
+        sandbox_runner=active_sandbox,
+        project_root=project_root,
+    )
     mcp_tools = mcp_manager.load_tools()
     for tool in mcp_tools:
         registry.register(tool, ["mcp"])
@@ -171,14 +208,40 @@ def main():
         skills_index=skill_manager.get_index(),
     )
 
+    def _fixed_context_tokens() -> int:
+        return count_tokens(system_prompt) + sum(
+            estimate_tool_schema_tokens(tool) for tool in registry.get_all()
+        )
+
+    context_status_tool = make_context_status_tool(
+        context_limit=config.agent.context_limit,
+        base_tokens=_fixed_context_tokens,
+    )
+    registry.register(context_status_tool, ["agent"])
+
     # LLM
     llm = _get_llm(config)
 
-    # Spawn context (provides LLM + tool resolver to spawn_agent)
+    # Tool resolver and lazy sub-model factory used by spawn_agent.
     def _resolve_tools(names: list[str]) -> list:
         return [t for t in registry.get_all() if t.name in names]
 
-    set_spawn_context(llm=llm, tool_registry=_resolve_tools)
+    submodel_cache = {}
+
+    def _spawn_model_factory(reference: str):
+        provider, model_name = parse_model_reference(reference, config.model.provider)
+        cache_key = (provider, model_name)
+        if cache_key not in submodel_cache:
+            child_model = config.model.model_copy(
+                update={
+                    "provider": provider,
+                    "model": model_name,
+                    "api_key": config.model.api_key if provider == config.model.provider else None,
+                }
+            )
+            child_config = config.model_copy(update={"model": child_model})
+            submodel_cache[cache_key] = _get_llm(child_config)
+        return submodel_cache[cache_key], model_registry.resolve(provider, model_name)
 
     # Session
     session_manager = SessionManager(sessions_dir)
@@ -191,8 +254,26 @@ def main():
     )
     perm_mgr.set_mode(config.agent.permissions_mode)
 
+    set_spawn_context(
+        llm=llm,
+        tool_registry=_resolve_tools,
+        model_factory=_spawn_model_factory,
+        main_provider=config.model.provider,
+        main_model=config.model.model,
+        agent_config=config.agent,
+        hook_mgr=hook_mgr,
+        perm_mgr=perm_mgr,
+    )
+
     # Graph
     tools = registry.get_all()
+    base_context_tokens = count_tokens(system_prompt) + sum(
+        estimate_tool_schema_tokens(tool) for tool in tools
+    )
+    delegation_policy = DelegationPolicy(
+        context_limit=config.agent.context_limit,
+        base_tokens=base_context_tokens,
+    )
     graph = create_agent_graph(
         llm=llm,
         system_prompt=system_prompt,
@@ -202,6 +283,8 @@ def main():
         hook_mgr=hook_mgr,
         agent_config=config.agent,
         perm_mgr=perm_mgr,
+        delegation_policy=delegation_policy,
+        base_context_tokens=base_context_tokens,
     )
 
     # State
@@ -209,6 +292,7 @@ def main():
         messages=[],
         project_context=str(project_root),
         iteration_count=0,
+        sub_agent_results={},
     )
 
     # Console

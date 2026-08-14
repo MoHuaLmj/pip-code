@@ -1,5 +1,6 @@
 from pathlib import Path
 from langchain_core.tools import tool
+from pip_code.tools.path_guard import guard_path
 
 
 def read_file(file_path: str, offset: int = 0, limit: int | None = None) -> str:
@@ -10,7 +11,10 @@ def read_file(file_path: str, offset: int = 0, limit: int | None = None) -> str:
         offset: Line number to start reading from (1-indexed). 0 means start from the beginning.
         limit: Maximum number of lines to read.
     """
-    path = Path(file_path)
+    path, denied = guard_path(file_path)
+    if denied:
+        return denied
+    assert path is not None
     if not path.exists():
         return f"Error: file not found: {file_path}"
     if not path.is_file():
@@ -40,7 +44,10 @@ def write_file(file_path: str, content: str) -> str:
         file_path: Absolute or relative path to the file.
         content: The full content to write to the file.
     """
-    path = Path(file_path)
+    path, denied = guard_path(file_path, write=True)
+    if denied:
+        return denied
+    assert path is not None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
@@ -58,7 +65,10 @@ def edit_file(file_path: str, old_string: str, new_string: str) -> str:
         old_string: The exact string to find and replace.
         new_string: The string to replace old_string with.
     """
-    path = Path(file_path)
+    path, denied = guard_path(file_path, write=True)
+    if denied:
+        return denied
+    assert path is not None
     if not path.exists():
         return f"Error: file not found: {file_path}"
     try:

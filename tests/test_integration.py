@@ -222,7 +222,9 @@ class TestContextCompression:
             msgs, threshold_pct=0.50, context_limit=500, llm=mock_llm
         )
         assert msgs[0] in result
-        assert msgs[3] in result
+        # Orphan ToolMessages are provider-invalid; preserve the error text in a
+        # protocol-neutral AIMessage instead of retaining an orphan tool result.
+        assert any("Traceback: TypeError at line 42" in str(msg.content) for msg in result)
 
     def test_l0_compression_produces_usable_summary(self):
         """After L0 trim, the summary still identifies what happened."""

@@ -169,7 +169,11 @@ def run_repl(
                 console.print_info("No messages to compress.")
                 continue
 
-            from pip_code.context.compression import _estimate_tokens, compress_messages
+            from pip_code.context.compression import (
+                _estimate_tokens,
+                compress_messages,
+                replacement_messages,
+            )
 
             total_tokens = sum(_estimate_tokens(m.content or "") for m in messages)
             pct = total_tokens / agent_config.context_limit * 100 if agent_config.context_limit else 0
@@ -179,7 +183,11 @@ def run_repl(
                 threshold_pct=0.0,
                 context_limit=agent_config.context_limit,
                 llm=llm,
-                snapshot_dir=Path(".pip/compression_snapshots") if agent_config.compress_snapshot_enabled else None,
+                snapshot_dir=(
+                    project_root / ".pip" / "compression_snapshots"
+                    if agent_config.compress_snapshot_enabled
+                    else None
+                ),
                 l0_threshold=agent_config.l0_trim_threshold,
             )
             logger.info(log)
@@ -187,7 +195,7 @@ def run_repl(
             after_tokens = sum(_estimate_tokens(m.content or "") for m in compressed)
             after_pct = after_tokens / agent_config.context_limit * 100 if agent_config.context_limit else 0
 
-            graph.update_state(config, {"messages": compressed})
+            graph.update_state(config, {"messages": replacement_messages(compressed)})
             detail = log.split("\n")[0].split("  |")[0] if log else ""
             console.print_compression(pct, after_pct, detail)
             continue
@@ -269,6 +277,12 @@ def run_repl(
                 context_limit=agent_config.context_limit if agent_config else 128000,
             )
             console.print(table)
+            continue
+
+        if cmd.startswith("/"):
+            console.print_warning(
+                f"Unknown slash command: {cmd}. Type /help to list available commands."
+            )
             continue
 
         if not cmd:

@@ -109,6 +109,11 @@ class TestAutoCleanL0:
         result = auto_clean_l0([])
         assert result == []
 
+    def test_respects_configured_l0_threshold(self):
+        msg = ToolMessage(content="x" * 100, tool_call_id="1", name="read_file")
+        result = auto_clean_l0([msg], l0_threshold=50)
+        assert result[0].content.startswith("[L0]")
+
 
 from pip_code.context.compression import compress_l1, fallback_sliding_window
 
@@ -237,6 +242,62 @@ class TestCompressMessages:
             context_limit=128000,
         )
         assert len(result) == len(msgs)
+
+    def test_aggressive_compression_never_leaves_orphan_tool_messages(self):
+        from unittest.mock import MagicMock
+
+        mock_llm = MagicMock()
+        mock_llm.invoke.return_value = AIMessage(content="read src/auth.py and found login")
+        msgs = [
+            HumanMessage(content="inspect auth"),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "read_file", "args": {"file_path": "src/auth.py"}, "id": "c1"}
+                ],
+            ),
+            ToolMessage(content="x" * 1000, tool_call_id="c1", name="read_file"),
+            AIMessage(content="login needs refactoring"),
+        ]
+
+        result, _ = compress_messages(msgs, 0.0, 1000, llm=mock_llm)
+
+        assert not any(isinstance(msg, ToolMessage) for msg in result)
+        assert result[0] == msgs[0]
+        assert result[-1] == msgs[-1]
+        prompt = mock_llm.invoke.call_args[0][0][0].content
+        assert "read_file" in prompt
+        assert "src/auth.py" in prompt
+
+    def test_summary_failure_preserves_complete_protocol_block(self):
+        from unittest.mock import MagicMock
+
+        mock_llm = MagicMock()
+        mock_llm.invoke.side_effect = RuntimeError("summary unavailable")
+        call = AIMessage(
+            content="",
+            tool_calls=[{"name": "grep", "args": {"pattern": "TODO"}, "id": "c1"}],
+        )
+        result_msg = ToolMessage(content="a.py:1 TODO", tool_call_id="c1", name="grep")
+
+        result, _ = compress_messages(
+            [HumanMessage(content="find TODOs"), call, result_msg],
+            0.0,
+            1000,
+            llm=mock_llm,
+        )
+
+        assert call in result
+        assert result_msg in result
+
+    def test_replacement_update_really_removes_old_history(self):
+        from langgraph.graph.message import add_messages
+        from pip_code.context.compression import replacement_messages
+
+        old = [HumanMessage(content="old"), AIMessage(content="old answer")]
+        new = [HumanMessage(content="compressed"), AIMessage(content="new answer")]
+        merged = add_messages(old, replacement_messages(new))
+        assert [msg.content for msg in merged] == ["compressed", "new answer"]
 
 
 class TestCompressionSnapshot:

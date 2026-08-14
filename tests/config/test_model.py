@@ -1,5 +1,11 @@
 import pytest
-from pip_code.config.model import ModelConfig, ToolsConfig, AgentConfig, PipConfig
+from pip_code.config.model import (
+    AgentConfig,
+    ModelConfig,
+    PipConfig,
+    SandboxConfig,
+    ToolsConfig,
+)
 
 
 class TestModelConfig:
@@ -23,6 +29,16 @@ class TestToolsConfig:
         assert cfg.allowed_commands == ["*"]
 
 
+class TestSandboxConfig:
+    def test_secure_defaults(self):
+        cfg = SandboxConfig()
+        assert cfg.enabled
+        assert cfg.backend == "auto"
+        assert cfg.required
+        assert cfg.mode == "workspace-write"
+        assert not cfg.network_access
+
+
 class TestAgentConfig:
     def test_defaults(self):
         cfg = AgentConfig()
@@ -35,4 +51,5 @@ class TestPipConfig:
         cfg = PipConfig()
         assert cfg.model.provider == "anthropic"
         assert cfg.tools.shell_timeout == 120
+        assert cfg.sandbox.required
         assert cfg.agent.max_iterations == 50

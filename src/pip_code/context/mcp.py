@@ -2,10 +2,12 @@ import asyncio
 import logging
 import os
 from contextlib import suppress
+from pathlib import Path
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_mcp_adapters.sessions import StdioConnection
 from pip_code.config.model import MCPServerConfig
+from pip_code.sandbox.runner import SandboxRunner
 
 logger = logging.getLogger(__name__)
 
@@ -108,8 +110,15 @@ def _wrap_async_tool(tool: BaseTool) -> BaseTool:
 
 
 class MCPManager:
-    def __init__(self, server_configs: list[MCPServerConfig]):
+    def __init__(
+        self,
+        server_configs: list[MCPServerConfig],
+        sandbox_runner: SandboxRunner | None = None,
+        project_root: Path | None = None,
+    ):
         self.configs = server_configs
+        self.sandbox_runner = sandbox_runner
+        self.project_root = project_root
 
     def load_tools(self) -> list[BaseTool]:
         """Connect to all configured MCP servers via MultiServerMCPClient.
@@ -122,11 +131,23 @@ class MCPManager:
 
         connections: dict[str, StdioConnection] = {}
         for cfg in self.configs:
+            command = cfg.command
+            args = list(cfg.args)
+            env = cfg.env if cfg.env else None
+            if self.sandbox_runner is not None:
+                wrapped = self.sandbox_runner.wrap_argv(
+                    [command, *args],
+                    cwd=self.project_root,
+                    extra_env=cfg.env,
+                )
+                command = wrapped.argv[0]
+                args = list(wrapped.argv[1:])
+                env = wrapped.env
             connections[cfg.name] = StdioConnection(
                 transport="stdio",
-                command=cfg.command,
-                args=cfg.args,
-                env=cfg.env if cfg.env else None,
+                command=command,
+                args=args,
+                env=env,
             )
 
         async def _load_all():

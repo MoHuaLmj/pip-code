@@ -1,4 +1,5 @@
 import pytest
+from pip_code.cli.slash_commands import SlashCommandCompleter
 from pip_code.cli.output import format_tool_call, format_tool_result, Console
 
 
@@ -23,3 +24,5 @@ class TestConsole:
     def test_console_creation(self):
         console = Console()
         assert console is not None
+        assert isinstance(console._session.completer, SlashCommandCompleter)
+        assert console._session.complete_while_typing
