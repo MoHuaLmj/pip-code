@@ -6,12 +6,36 @@ from prompt_toolkit.layout import Layout
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.containers import Window
 from prompt_toolkit.formatted_text import merge_formatted_text
+from rich.console import Console as RichConsole
+from rich.text import Text
 
 logger = logging.getLogger(__name__)
 
+_diff_console = RichConsole()
 
-def confirm_dialog(tool_name: str, command: str, danger_level: str) -> str:
+
+def _print_diff(diff_text: str, console: RichConsole | None = None) -> None:
+    """Render a unified diff with red/green backgrounds for removed/added lines."""
+    console = console or _diff_console
+    for i, line in enumerate(diff_text.split("\n")):
+        if i < 2:  # unified diff file headers (--- a/..., +++ b/...)
+            style = "dim"
+        elif line.startswith("@@"):
+            style = "cyan"
+        elif line.startswith("+"):
+            style = "white on rgb(46,100,60)"
+        elif line.startswith("-"):
+            style = "white on rgb(120,45,50)"
+        else:
+            style = None
+        console.print(Text(line, style=style) if style else Text(line))
+
+
+def confirm_dialog(tool_name: str, command: str, danger_level: str, diff_preview: str | None = None) -> str:
     """Show a terminal confirmation dialog with arrow-key selection."""
+    if diff_preview:
+        print()
+        _print_diff(diff_preview)
     options = [
         ("Allow once", "allow_once"),
         (f"Always allow: {tool_name} \"{command[:60]}\"", "allow_always_this"),

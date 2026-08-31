@@ -28,13 +28,20 @@ pip_theme = Theme({
 
 
 class Console:
-    def __init__(self):
-        self._console = RichConsole(theme=pip_theme)
-        self._session = PromptSession(
-            history=InMemoryHistory(),
-            completer=SlashCommandCompleter(),
-            complete_while_typing=True,
-        )
+    def __init__(self, rich_console=None):
+        self._console = rich_console or RichConsole(theme=pip_theme)
+        self._live = None
+        self._stream_buffer: list[str] | None = None
+        self._session = None  # created lazily: PromptSession needs a real tty
+
+    def _get_session(self):
+        if self._session is None:
+            self._session = PromptSession(
+                history=InMemoryHistory(),
+                completer=SlashCommandCompleter(),
+                complete_while_typing=True,
+            )
+        return self._session
 
     # ── basic output ──────────────────────────────────────────────
 
@@ -85,6 +92,41 @@ class Console:
     def print_response(self, content: str):
         """Render LLM response with Markdown support."""
         self._console.print(Markdown(content))
+
+    # ── streaming ───────────────────────────────────────────────
+
+    def begin_stream(self):
+        """Open a live-rendered streaming segment (terminals only)."""
+        self._stream_buffer = []
+        self._live = None
+        if self._console.is_terminal:
+            from rich.live import Live
+
+            self._live = Live(
+                console=self._console,
+                refresh_per_second=8,
+                vertical_overflow="visible",
+            )
+            self._live.start()
+
+    def stream_token(self, text: str):
+        """Append a streaming LLM token; Markdown is rendered live."""
+        if self._stream_buffer is None:
+            self.begin_stream()
+        self._stream_buffer.append(text)
+        if self._live is not None:
+            self._live.update(Markdown("".join(self._stream_buffer)))
+
+    def end_stream(self):
+        """Finalize the segment: leave the rendered Markdown on screen."""
+        if self._stream_buffer is None:
+            return
+        if self._live is not None:
+            self._live.stop()
+            self._live = None
+        else:
+            self._console.print(Markdown("".join(self._stream_buffer)))
+        self._stream_buffer = None
 
     # ── messages ──────────────────────────────────────────────────
 
@@ -140,7 +182,7 @@ class Console:
         width = self._console.width - 4 if self._console.width else 76
         sep = Text("─" * width, style="dimmed")
         self._console.print(sep)
-        result = self._session.prompt(
+        result = self._get_session().prompt(
             HTML(f"<bold>{message}</bold> "),
             complete_style=CompleteStyle.COLUMN,
         )

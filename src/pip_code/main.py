@@ -71,6 +71,29 @@ PROVIDER_ENV_KEY = {
     "deepseek": "DEEPSEEK_API_KEY",
 }
 
+_FALLBACK_MODELS = {
+    "deepseek": "deepseek-v4-flash",
+    "openai": "gpt-5.6-terra",
+    "anthropic": "claude-sonnet-4-6",
+}
+
+
+def _apply_env_provider_fallback(config):
+    """Zero-config startup: when the provider was never explicitly configured
+    and its API key is missing, switch to the single provider that has a key
+    in the environment (plus that provider's default model)."""
+    model = config.model
+    if model.api_key or os.environ.get(PROVIDER_ENV_KEY.get(model.provider, "")):
+        return
+    if "provider" in model.model_fields_set:
+        return
+    available = [p for p, env in PROVIDER_ENV_KEY.items() if os.environ.get(env)]
+    if len(available) == 1:
+        provider = available[0]
+        model.provider = provider
+        if "model" not in model.model_fields_set:
+            model.model = _FALLBACK_MODELS[provider]
+
 
 def _get_llm(config):
     provider = config.model.provider
@@ -89,14 +112,14 @@ def _get_llm(config):
             f"No API key found for provider '{provider}'.\n"
             f"Set it via one of:\n"
             f"  1. Environment variable: export {env_var}=your-key\n"
-            f"  2. Config file: add 'api_key = \"...\"' to [model] section in ~/.config/pip/pip.toml"
+            f"  2. Config file: add 'api_key = \"...\"' to [model] section in ~/.config/pip-code/pip.toml"
         )
 
     return provider_cls(**kwargs)
 
 
 def _resolve_paths():
-    user_config_dir = Path.home() / ".config" / "pip"
+    user_config_dir = Path.home() / ".config" / "pip-code"
     user_config_path = user_config_dir / "pip.toml"
     sessions_dir = user_config_dir / "sessions"
     tasks_db = user_config_dir / "tasks.db"
@@ -123,6 +146,7 @@ def main():
     # Config
     user_config = Path(args.config) if args.config else user_config_path
     config = load_config(project_root, user_config_path=user_config)
+    _apply_env_provider_fallback(config)
 
     sandbox_config = config.sandbox
     if args.sandbox_doctor:
@@ -245,12 +269,13 @@ def main():
 
     # Session
     session_manager = SessionManager(sessions_dir)
+    session_manager.cleanup()
     checkpointer = create_checkpointer(sessions_dir / "checkpoints.db")
 
     # Permissions
     perm_mgr = PermissionManager(
         project_root=project_root,
-        user_config_dir=Path(Path.home(), ".config", "pip"),
+        user_config_dir=Path(Path.home(), ".config", "pip-code"),
     )
     perm_mgr.set_mode(config.agent.permissions_mode)
 
@@ -318,6 +343,7 @@ def main():
             perm_mgr=perm_mgr,
         )
         hook_mgr.run("SessionStop", {})
+        mcp_manager.close()
         sys.exit(exit_code)
     else:
         exit_code = run_repl(
@@ -329,6 +355,7 @@ def main():
             tools=tools,
         )
         hook_mgr.run("SessionStop", {})
+        mcp_manager.close()
         sys.exit(exit_code)
 
 

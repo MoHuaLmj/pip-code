@@ -1,11 +1,12 @@
 import asyncio
 import logging
 import os
+import threading
 from contextlib import suppress
 from pathlib import Path
 from langchain_core.tools import BaseTool, StructuredTool
-from langchain_mcp_adapters.client import MultiServerMCPClient
-from langchain_mcp_adapters.sessions import StdioConnection
+from langchain_mcp_adapters.sessions import StdioConnection, create_session
+from langchain_mcp_adapters.tools import load_mcp_tools
 from pip_code.config.model import MCPServerConfig
 from pip_code.sandbox.runner import SandboxRunner
 
@@ -79,37 +80,20 @@ def _augment_error(tool_name: str, error_msg: str) -> str:
     )
 
 
-def _wrap_async_tool(tool: BaseTool) -> BaseTool:
-    """Wrap an async-only MCP tool so it supports sync invocation.
-
-    The wrapper retains the original tool's name, description, and args_schema.
-    Each invocation creates a fresh asyncio event loop to run the MCP call.
-    Error results are augmented with guidance to help the LLM self-correct.
-    """
-
-    async def _call_async(**kwargs):
-        try:
-            return await tool.ainvoke(kwargs)
-        except Exception as e:
-            msg = str(e)
-            return _augment_error(tool.name, msg)
-
-    def _run_sync(**kwargs):
-        return asyncio.run(_call_async(**kwargs))
-
-    wrapped = StructuredTool.from_function(
-        func=_run_sync,
-        name=tool.name,
-        description=tool.description,
-        args_schema=tool.args_schema,
-        return_direct=False,
-    )
-    # Preserve the original tool's metadata
-    wrapped.metadata = getattr(tool, "metadata", None)
-    return wrapped
+def _expand_env(env: dict[str, str]) -> dict[str, str]:
+    """Expand ${VAR} references so secrets can stay in the environment."""
+    return {key: os.path.expandvars(value) for key, value in env.items()}
 
 
 class MCPManager:
+    """Keeps one long-lived stdio session per server on a background event loop.
+
+    Tool calls are bridged to that loop, so the MCP server process (e.g. npx)
+    is started once at load time instead of on every invocation. A call that
+    fails on the persistent session falls back to a fresh one-shot session.
+    Servers are isolated: a dead server only costs its own tools.
+    """
+
     def __init__(
         self,
         server_configs: list[MCPServerConfig],
@@ -119,26 +103,24 @@ class MCPManager:
         self.configs = server_configs
         self.sandbox_runner = sandbox_runner
         self.project_root = project_root
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._session_cms: list = []
 
     def load_tools(self) -> list[BaseTool]:
-        """Connect to all configured MCP servers via MultiServerMCPClient.
-
-        Each tool returned creates a fresh MCP session on every invocation,
-        so there is no stale session problem.
-        """
         if not self.configs:
             return []
 
         connections: dict[str, StdioConnection] = {}
+        timeouts: dict[str, int] = {}
         for cfg in self.configs:
             command = cfg.command
             args = list(cfg.args)
-            env = cfg.env if cfg.env else None
+            env = _expand_env(cfg.env) or None
             if self.sandbox_runner is not None:
                 wrapped = self.sandbox_runner.wrap_argv(
                     [command, *args],
                     cwd=self.project_root,
-                    extra_env=cfg.env,
+                    extra_env=env,
                 )
                 command = wrapped.argv[0]
                 args = list(wrapped.argv[1:])
@@ -149,14 +131,94 @@ class MCPManager:
                 args=args,
                 env=env,
             )
+            timeouts[cfg.name] = cfg.timeout
 
-        async def _load_all():
-            client = MultiServerMCPClient(connections, tool_name_prefix=True)
-            tools = await client.get_tools()
-            return [_wrap_async_tool(t) for t in tools]
+        self._loop = asyncio.new_event_loop()
+        threading.Thread(
+            target=self._loop.run_forever, daemon=True, name="pip-mcp"
+        ).start()
+        opened = self._run(self._open_all(connections, timeouts))
+
+        tools: list[BaseTool] = []
+        for name, connection, server_tools in opened:
+            for t in server_tools:
+                tools.append(self._wrap_tool(name, connection, t))
+        return tools
+
+    async def _open_all(self, connections: dict, timeouts: dict) -> list:
+        opened = []
+        for name, connection in connections.items():
+            cm = None
+            try:
+                cm = create_session(connection)
+                session = await cm.__aenter__()
+                await asyncio.wait_for(session.initialize(), timeout=timeouts[name])
+                server_tools = await asyncio.wait_for(
+                    load_mcp_tools(session, server_name=name, tool_name_prefix=True),
+                    timeout=timeouts[name],
+                )
+                self._session_cms.append(cm)
+                opened.append((name, connection, server_tools))
+            except Exception as e:
+                logger.warning(
+                    "MCP server '%s' unavailable, skipping its tools: %s", name, e
+                )
+                if cm is not None:
+                    with suppress(Exception):
+                        await cm.__aexit__(None, None, None)
+        return opened
+
+    def _run(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
+
+    def _wrap_tool(self, name: str, connection, tool) -> BaseTool:
+        async def _call_persistent_or_fresh(**kwargs):
+            try:
+                return await tool.ainvoke(kwargs)
+            except Exception:
+                # The persistent session died — retry once on a fresh session.
+                fresh = await load_mcp_tools(
+                    None,
+                    connection=connection,
+                    server_name=name,
+                    tool_name_prefix=True,
+                )
+                match = next((t for t in fresh if t.name == tool.name), None)
+                if match is None:
+                    raise
+                return await match.ainvoke(kwargs)
+
+        def _run_sync(**kwargs):
+            try:
+                return self._run(_call_persistent_or_fresh(**kwargs))
+            except Exception as e:
+                return _augment_error(tool.name, str(e))
+
+        wrapped = StructuredTool.from_function(
+            func=_run_sync,
+            name=tool.name,
+            description=tool.description,
+            args_schema=tool.args_schema,
+            return_direct=False,
+        )
+        wrapped.metadata = getattr(tool, "metadata", None)
+        return wrapped
+
+    def close(self):
+        """Shut down persistent sessions and the background loop."""
+        if self._loop is None:
+            return
+
+        async def _close_all():
+            for cm in reversed(self._session_cms):
+                with suppress(Exception):
+                    await cm.__aexit__(None, None, None)
 
         try:
-            return asyncio.run(_load_all())
+            self._run(_close_all())
         except Exception as e:
-            logger.warning(f"MCP tool loading failed: {e}")
-            return []
+            logger.warning("MCP shutdown error: %s", e)
+        finally:
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._loop = None
+            self._session_cms = []

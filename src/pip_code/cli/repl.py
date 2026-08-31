@@ -1,5 +1,6 @@
 import sys
 import logging
+import time
 from pathlib import Path
 from langchain_core.messages import HumanMessage
 from pip_code.agent.state import AgentState
@@ -33,23 +34,46 @@ def _handle_user_input(
     state["messages"] = [human_msg]
 
     try:
-        for event in graph.stream(state, config, stream_mode="updates"):
-            for node_name, node_output in event.items():
+        streamed = False
+        batch_start: list[float | None] = [None]
+        for mode, payload in graph.stream(
+            state, config, stream_mode=["updates", "messages"]
+        ):
+            if mode == "messages":
+                chunk, metadata = payload
+                # Only streamed LLM response tokens carry the tag; tool results
+                # and internal calls (compression) are left to the updates path
+                if "pip-response" not in (metadata.get("tags") or []):
+                    continue
+                text = chunk.content if isinstance(chunk.content, str) else ""
+                if text:
+                    console.stream_token(text)
+                    streamed = True
+                continue
+
+            # updates mode
+            console.end_stream()  # close any live segment before tool lines
+            for node_name, node_output in payload.items():
                 if node_name == "tools":
+                    started = batch_start[0]
+                    elapsed = time.time() - started if started else 0.0
                     for msg in node_output.get("messages", []):
                         console.print_tool_result(
                             msg.name if hasattr(msg, 'name') else "tool",
                             str(msg.content)[:200],
-                            0,
+                            elapsed,
                         )
+                    batch_start[0] = None
                 elif node_name == "think":
                     msgs = node_output.get("messages", [])
                     for msg in msgs:
                         if hasattr(msg, "tool_calls") and msg.tool_calls:
                             for tc in msg.tool_calls:
                                 console.print_tool_call(tc["name"], tc["args"])
-                    if msgs and hasattr(msgs[-1], "content") and msgs[-1].content:
+                    if not streamed and msgs and hasattr(msgs[-1], "content") and msgs[-1].content:
                         console.print_response(msgs[-1].content)
+                    if msgs and getattr(msgs[-1], "tool_calls", None):
+                        batch_start[0] = time.time()
     except Exception as e:
         console.print_error(str(e))
 
@@ -62,6 +86,30 @@ def _start_new_session(session_manager, task_manager, hook_mgr, first_prompt="")
     config = {"configurable": {"thread_id": thread_id}}
     task_manager.set_thread_id(thread_id)
     hook_mgr.thread_id = thread_id
+    return thread_id, config
+
+
+def _fork_session(graph, session_manager, task_manager, hook_mgr, idx, console):
+    """Copy a past session's messages into a freshly created thread."""
+    old_tid = session_manager.get_thread_id_by_index(idx)
+    if old_tid is None:
+        console.print_error(f"Session #{idx} not found.")
+        return None, None
+    try:
+        old_state = graph.get_state({"configurable": {"thread_id": old_tid}})
+    except Exception:
+        old_state = None
+
+    thread_id, config = _start_new_session(
+        session_manager, task_manager, hook_mgr,
+        first_prompt="(forked)",
+    )
+    if old_state and old_state.values and "messages" in old_state.values:
+        old_msgs = old_state.values["messages"]
+        if old_msgs:
+            graph.update_state(config, {"messages": old_msgs})
+            console.print_info(f"Forked session #{idx} — {len(old_msgs)} messages carried over.")
+    console.print_info(f"Forked from #{idx} as new session.")
     return thread_id, config
 
 
@@ -233,24 +281,9 @@ def run_repl(
             except (ValueError, IndexError):
                 console.print_error("Usage: /fork <session_number>")
                 continue
-            old_tid = session_manager.get_thread_id_by_index(idx)
-            if old_tid is None:
-                console.print_error(f"Session #{idx} not found.")
-                continue
-            try:
-                old_state = graph.get_state({"configurable": {"thread_id": old_tid}})
-            except Exception:
-                old_state = None
-
-            thread_id, config = _start_new_session(
-                session_manager, task_manager, hook_mgr,
-                first_prompt="(forked)",
+            thread_id, config = _fork_session(
+                graph, session_manager, task_manager, hook_mgr, idx, console
             )
-            if old_state and old_state.values and "messages" in old_state.values:
-                old_msgs = old_state.values["messages"]
-                if old_msgs:
-                    console.print_info(f"Forked session #{idx} — {len(old_msgs)} messages carried over.")
-            console.print_info(f"Forked from #{idx} as new session.")
             continue
 
         if cmd == "/context":
@@ -265,7 +298,7 @@ def run_repl(
                 console.print_error(f"Could not read state: {e}")
                 continue
 
-            memory_dir = Path.home() / ".config" / "pip" / "memory"
+            memory_dir = Path.home() / ".config" / "pip-code" / "memory"
             snapshot_dir = project_root / ".pip" / "compression_snapshots"
 
             table = build_context_table(

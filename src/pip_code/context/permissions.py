@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -29,6 +30,10 @@ _SENSITIVE_FILE_PATTERNS = [
     re.compile(r"(^|/)\.ssh/"),
 ]
 
+# Output redirection, heredocs and tee all create/overwrite files via shell,
+# bypassing the write_file diff-preview review path
+_SHELL_WRITE_PATTERN = re.compile(r">{1,2}\s*\S|<<|\btee\b")
+
 _SAFE_TOOLS = {
     "grep", "glob", "task_create", "task_update", "task_list",
     "memory_save", "memory_update", "memory_search", "memory_delete",
@@ -46,8 +51,7 @@ def _wildcard_match(pattern: str, value: str) -> bool:
 def _is_outside_project(path_str: str, project_root: Path) -> bool:
     try:
         resolved = Path(path_str).expanduser().resolve()
-        root = project_root.resolve()
-        return not str(resolved).startswith(str(root))
+        return not resolved.is_relative_to(project_root.resolve())
     except Exception:
         return True
 
@@ -122,9 +126,10 @@ class PermissionManager:
         rules_dir.mkdir(parents=True, exist_ok=True)
         rules_file = rules_dir / "permissions.toml"
 
+        # json.dumps escapes quotes/backslashes — a raw pattern would break TOML
         new_rule = (
-            f'\n[[rules]]\ntool = "{tool}"\n'
-            f'pattern = "{pattern}"\naction = "{action}"\n'
+            f"\n[[rules]]\ntool = {json.dumps(tool)}\n"
+            f"pattern = {json.dumps(pattern)}\naction = {json.dumps(action)}\n"
         )
         with open(rules_file, "a", encoding="utf-8") as f:
             f.write(new_rule)
@@ -149,6 +154,8 @@ class PermissionManager:
                 return "dangerous"
 
         if tool_name == "shell":
+            if _SHELL_WRITE_PATTERN.search(arg_summary):
+                return "dangerous"
             return "sensitive"
 
         if tool_name in ("read_file", "write_file", "edit_file"):
@@ -161,7 +168,8 @@ class PermissionManager:
                     return "dangerous"
             return "safe"
 
-        if tool_name in ("web_search", "web_fetchWebContent"):
+        # Substring match: MCP tools carry a server prefix (e.g. web_web_search)
+        if "web_search" in tool_name or "web_fetch" in tool_name:
             return "dangerous"
 
         if tool_name in _SAFE_TOOLS:
@@ -179,9 +187,10 @@ class PermissionManager:
                 self._log(tool_name, arg_summary, "deny", reason)
                 return CheckResult(action="deny", reason=reason)
 
-        # 2. Plan mode
+        # 2. Plan mode: read-only — only known safe/read tools pass, so
+        #    MCP tools of any naming are blocked as well
         if self._mode == "plan":
-            if tool_name in ("shell", "write_file", "edit_file") or tool_name.startswith("mcp__"):
+            if tool_name not in (_SAFE_TOOLS | {"read_file"}):
                 reason = "Plan mode: writes and executes are blocked"
                 self._log(tool_name, arg_summary, "deny", reason)
                 return CheckResult(action="deny", reason=reason)
@@ -215,7 +224,14 @@ class PermissionManager:
         return CheckResult(action="ask", reason=reason)
 
     def _match_rule(self, rule: PermissionRule, tool_name: str, arg_summary: str) -> bool:
-        return _wildcard_match(rule.tool, tool_name) and _wildcard_match(rule.pattern, arg_summary)
+        if not _wildcard_match(rule.tool, tool_name):
+            return False
+        if rule.action == "deny":
+            # Deny rules match anywhere in the argument so compound commands
+            # (e.g. `cd /tmp && rm -rf x`) cannot bypass a `rm *` deny
+            regex = re.escape(rule.pattern).replace(r"\*", ".*")
+            return bool(re.search(regex, arg_summary, re.IGNORECASE))
+        return _wildcard_match(rule.pattern, arg_summary)
 
     # -- session allow_once -------------------------------------------
 

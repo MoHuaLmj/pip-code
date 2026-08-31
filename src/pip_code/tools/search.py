@@ -1,5 +1,6 @@
 from pathlib import Path
 import fnmatch
+import re
 from langchain_core.tools import tool
 from pip_code.tools.path_guard import guard_path
 
@@ -14,13 +15,23 @@ def _should_ignore(filepath: Path, root: Path) -> bool:
     return False
 
 
-def grep(pattern: str, path: str = ".", include: str = "*") -> str:
+def grep(
+    pattern: str,
+    path: str = ".",
+    include: str = "*",
+    regex: bool = False,
+    ignore_case: bool = False,
+    context: int = 0,
+) -> str:
     """Search for a pattern in files within a directory.
 
     Args:
-        pattern: String to search for (literal match, not regex).
+        pattern: Text to search for; treated as a regular expression when regex=True.
         path: Directory or file to search in.
         include: Glob pattern filter for files (e.g., "*.py").
+        regex: Match pattern as a regular expression instead of literal text.
+        ignore_case: Case-insensitive matching.
+        context: Number of context lines to show around each match.
     """
     root, denied = guard_path(path)
     if denied:
@@ -28,6 +39,13 @@ def grep(pattern: str, path: str = ".", include: str = "*") -> str:
     assert root is not None
     if not root.exists():
         return f"Error: path not found: {path}"
+    try:
+        compiled = re.compile(
+            pattern if regex else re.escape(pattern),
+            re.IGNORECASE if ignore_case else 0,
+        )
+    except re.error as e:
+        return f"Error: invalid regex: {e}"
     files = [root] if root.is_file() else sorted(root.rglob("*"))
     results = []
     match_count = 0
@@ -39,15 +57,31 @@ def grep(pattern: str, path: str = ".", include: str = "*") -> str:
         if not fnmatch.fnmatch(f.name, include):
             continue
         try:
-            for i, line in enumerate(f.read_text().split("\n"), 1):
-                if pattern in line:
-                    results.append(f"{f.relative_to(root)}:{i}: {line.strip()}")
-                    match_count += 1
-                    if match_count >= 200:
-                        results.append("... (truncated at 200 matches)")
-                        return "\n".join(results)
+            lines = f.read_text().split("\n")
         except (UnicodeDecodeError, PermissionError):
             continue
+        matched: set[int] = set()
+        shown: set[int] = set()
+        truncated = False
+        for i, line in enumerate(lines):
+            if compiled.search(line):
+                matched.add(i)
+                for j in range(max(0, i - context), min(len(lines), i + context + 1)):
+                    shown.add(j)
+                match_count += 1
+                if match_count >= 200:
+                    truncated = True
+                    break
+        prev = -2
+        for j in sorted(shown):
+            if prev >= 0 and j > prev + 1:
+                results.append("--")
+            marker = ":" if j in matched else "-"
+            results.append(f"{f.relative_to(root)}:{j + 1}{marker} {lines[j].strip()[:200]}")
+            prev = j
+        if truncated:
+            results.append("... (truncated at 200 matches)")
+            break
     if not results:
         return f"No matches found for '{pattern}' in {path}"
     return "\n".join(results)

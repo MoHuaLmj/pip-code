@@ -14,7 +14,7 @@ class TestIntegration:
         """Simulate: user asks to read a file, agent calls tool, gets result, responds."""
         call_count = [0]
 
-        def mock_invoke(messages):
+        def mock_invoke(messages, config=None):
             call_count[0] += 1
             if call_count[0] == 1:
                 return AIMessage(

@@ -59,3 +59,21 @@ class TestShellTool:
         finally:
             set_sandbox_runner(None)
         assert "background commands are disabled" in result
+
+    def test_background_returns_pid_and_log_path(self, monkeypatch):
+        proc = MagicMock()
+        proc.pid = 4242
+        popen_calls = []
+
+        def fake_popen(*args, **kwargs):
+            popen_calls.append(kwargs)
+            return proc
+
+        monkeypatch.setattr("pip_code.tools.shell.subprocess.Popen", fake_popen)
+        result = shell("long running task", background=True)
+
+        assert "PID 4242" in result
+        assert "output:" in result
+        assert len(popen_calls) == 1
+        assert popen_calls[0]["stdout"] is popen_calls[0]["stderr"]
+        assert popen_calls[0]["start_new_session"] is True

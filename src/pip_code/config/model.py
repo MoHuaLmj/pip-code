@@ -86,6 +86,7 @@ class MCPServerConfig(BaseModel):
     command: str
     args: list[str] = []
     env: dict[str, str] = {}
+    timeout: int = Field(default=30, ge=1, le=300, description="Tool loading timeout in seconds")
 
 
 class PipConfig(BaseModel):

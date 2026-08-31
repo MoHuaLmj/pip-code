@@ -1,3 +1,4 @@
+import difflib
 import logging
 import time
 from pathlib import Path
@@ -56,6 +57,52 @@ def _deny_pattern_from_args(tool_name: str, tool_args: dict) -> str:
     return "*"
 
 
+def _preview_edit_diff(tool_name: str, tool_args: dict) -> str | None:
+    """Best-effort unified diff of a pending write, shown before confirmation."""
+    if tool_name not in ("write_file", "edit_file"):
+        return None
+    try:
+        from pip_code.tools.path_guard import resolve_tool_path
+
+        file_path = tool_args.get("file_path", "")
+        path = resolve_tool_path(file_path)
+        old = path.read_text() if path.exists() else ""
+        if tool_name == "edit_file":
+            old_str = tool_args.get("old_string", "")
+            if old_str not in old:
+                return None
+            new = old.replace(old_str, tool_args.get("new_string", ""), 1)
+        else:
+            new = tool_args.get("content", "")
+        diff = difflib.unified_diff(
+            old.splitlines(keepends=True),
+            new.splitlines(keepends=True),
+            fromfile=f"a/{file_path}",
+            tofile=f"b/{file_path}",
+        )
+        lines = list(diff)
+        if len(lines) > 60:
+            lines = lines[:60] + ["... (diff truncated)\n"]
+        return "".join(lines).rstrip() or None
+    except Exception:
+        return None
+
+
+def _invoke_llm(bound_llm, messages):
+    """Stream the LLM response and merge chunks, so REPL token streaming works.
+
+    Falls back to invoke() for models/mocks that yield no stream chunks.
+    The tag lets the REPL distinguish streamed response tokens from other
+    messages (tool results, internal summarization calls) on the event bus.
+    """
+    final = None
+    for chunk in bound_llm.stream(messages, config={"tags": ["pip-response"]}):
+        final = chunk if final is None else final + chunk
+    if final is None:
+        final = bound_llm.invoke(messages, config={"tags": ["pip-response"]})
+    return final
+
+
 def make_think_node(
     llm: BaseChatModel,
     system_prompt: str,
@@ -104,7 +151,7 @@ def make_think_node(
             logger.info(log)
             compressed.insert(0, SystemMessage(content=full_prompt))
             compressed = _repair_messages(compressed)
-            response = llm_with_tools.invoke(compressed)
+            response = _invoke_llm(llm_with_tools, compressed)
             persisted = [msg for msg in compressed if not isinstance(msg, SystemMessage)]
             message_update = replacement_messages([*persisted, response])
 
@@ -120,7 +167,7 @@ def make_think_node(
                 SystemMessage(content=full_prompt + warning),
             )
             cleaned = _repair_messages(cleaned)
-            response = llm_with_tools.invoke(cleaned)
+            response = _invoke_llm(llm_with_tools, cleaned)
             persisted = [msg for msg in cleaned if not isinstance(msg, SystemMessage)]
             message_update = replacement_messages([*persisted, response])
 
@@ -128,7 +175,7 @@ def make_think_node(
             # Normal mode
             full_messages = [SystemMessage(content=full_prompt), *messages]
             full_messages = _repair_messages(full_messages)
-            response = llm_with_tools.invoke(full_messages)
+            response = _invoke_llm(llm_with_tools, full_messages)
             message_update = [response]
 
         return {
@@ -223,7 +270,10 @@ def make_tools_node_with_hooks(
                         from pip_code.cli.permissions_ui import confirm_dialog
 
                         danger = perm_mgr.classify_danger(tool_name, arg_summary)
-                        choice = confirm_dialog(tool_name, arg_summary, danger)
+                        diff_preview = _preview_edit_diff(tool_name, tool_args)
+                        choice = confirm_dialog(
+                            tool_name, arg_summary, danger, diff_preview=diff_preview
+                        )
 
                         if choice == "allow_once":
                             perm_mgr.mark_allow_once(tool_name, arg_summary)

@@ -1,5 +1,6 @@
 import subprocess
 import re
+import tempfile
 from pathlib import Path
 from langchain_core.tools import tool
 from pip_code.sandbox.runner import SandboxRunner
@@ -66,6 +67,18 @@ def shell(command: str, timeout: int = 120, background: bool = False, force: boo
                 parts.append("[output truncated by sandbox]")
             parts.append(f"[exit code: {result.returncode}]")
             return "\n".join(parts)
+        if background:
+            log = tempfile.NamedTemporaryFile(
+                prefix="pip-shell-", suffix=".log", delete=False
+            )
+            proc = subprocess.Popen(
+                command, shell=True, stdout=log, stderr=log,
+                executable="/bin/bash", start_new_session=True,
+            )
+            log.close()
+            return (
+                f"[background] started PID {proc.pid}, output: {log.name}"
+            )
         result = subprocess.run(
             command, shell=True, capture_output=True, text=True,
             timeout=timeout, executable="/bin/bash",

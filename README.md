@@ -103,7 +103,7 @@ Two-layer config, project-level overrides user-level:
 
 | Level | Path | Priority |
 |-------|------|----------|
-| User | `~/.config/pip/pip.toml` | Base |
+| User | `~/.config/pip-code/pip.toml` | Base |
 | Project | `<project_root>/pip.toml` | Override |
 
 ```toml

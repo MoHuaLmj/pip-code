@@ -134,7 +134,10 @@ def compress_l1(
         f"[{index}] {_serialize_message(msg)}" for index, msg in enumerate(messages)
     )
     prompt = L1_SUMMARIZE_PROMPT.format(max_chars=max_output_chars, text=full_text)
-    response = llm.invoke([HumanMessage(content=prompt)])
+    # Tagged so REPL token streaming can filter out internal summarization output
+    response = llm.invoke(
+        [HumanMessage(content=prompt)], config={"tags": ["pip-internal"]}
+    )
     summary = response.content if hasattr(response, "content") else str(response)
     summary = str(summary)
     if len(summary) > max_output_chars:

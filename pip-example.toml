@@ -42,6 +42,7 @@ sub_agent_allowed_tools = ["read_file", "grep", "glob"]
 name = "web"
 command = "npx"
 args = ["-y", "open-websearch@latest"]
+timeout = 30                        # 工具装载超时（秒），超时只跳过该 server
 env = { NODE_ENV = "production", MODE = "stdio", NODE_OPTIONS = "--max-http-header-size=65536" }
 
 # GitHub
@@ -49,4 +50,5 @@ env = { NODE_ENV = "production", MODE = "stdio", NODE_OPTIONS = "--max-http-head
 name = "github"
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-github"]
-env = { GITHUB_PERSONAL_ACCESS_TOKEN = "your github token" }
+# 密钥走环境变量：${VAR} 在启动时展开，避免明文写入配置文件
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }

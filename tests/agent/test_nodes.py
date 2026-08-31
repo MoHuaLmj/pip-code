@@ -119,3 +119,99 @@ class TestRouteNode:
         )
         result = make_route_node(state, max_iterations=50)
         assert result == "__end__"
+
+
+class TestPreviewEditDiff:
+    def test_edit_file_diff_shows_replacement(self, tmp_path):
+        from pip_code.agent.nodes import _preview_edit_diff
+
+        target = tmp_path / "src.py"
+        target.write_text("def hello():\n    pass\n")
+        diff = _preview_edit_diff(
+            "edit_file",
+            {"file_path": str(target), "old_string": "pass", "new_string": "return 1"},
+        )
+        assert diff is not None
+        assert "-    pass" in diff
+        assert "+    return 1" in diff
+        assert f"a/{target}" in diff
+
+    def test_write_file_diff_against_existing_content(self, tmp_path):
+        from pip_code.agent.nodes import _preview_edit_diff
+
+        target = tmp_path / "src.py"
+        target.write_text("old line\n")
+        diff = _preview_edit_diff(
+            "write_file", {"file_path": str(target), "content": "new line\n"}
+        )
+        assert diff is not None
+        assert "-old line" in diff
+        assert "+new line" in diff
+
+    def test_new_file_shows_additions(self, tmp_path):
+        from pip_code.agent.nodes import _preview_edit_diff
+
+        target = tmp_path / "new.py"
+        diff = _preview_edit_diff(
+            "write_file", {"file_path": str(target), "content": "fresh\n"}
+        )
+        assert diff is not None
+        assert "+fresh" in diff
+
+    def test_non_write_tools_return_none(self):
+        from pip_code.agent.nodes import _preview_edit_diff
+
+        assert _preview_edit_diff("shell", {"command": "ls"}) is None
+
+    def test_stale_old_string_returns_none(self, tmp_path):
+        from pip_code.agent.nodes import _preview_edit_diff
+
+        target = tmp_path / "src.py"
+        target.write_text("content\n")
+        assert _preview_edit_diff(
+            "edit_file",
+            {"file_path": str(target), "old_string": "absent", "new_string": "x"},
+        ) is None
+
+
+class TestInvokeLlmStreaming:
+    def test_merges_streamed_chunks(self):
+        from langchain_core.messages import AIMessageChunk
+        from pip_code.agent.nodes import _invoke_llm
+
+        llm = MagicMock()
+        llm.stream.return_value = iter(
+            [AIMessageChunk(content="Hel"), AIMessageChunk(content="lo")]
+        )
+        result = _invoke_llm(llm, [])
+        assert result.content == "Hello"
+        llm.invoke.assert_not_called()
+
+    def test_falls_back_to_invoke_without_chunks(self):
+        from pip_code.agent.nodes import _invoke_llm
+
+        llm = MagicMock()
+        llm.stream.return_value = iter([])
+        llm.invoke.return_value = AIMessage(content="fallback")
+        result = _invoke_llm(llm, [])
+        assert result.content == "fallback"
+        llm.invoke.assert_called_once()
+
+    def test_think_uses_streaming_path(self):
+        from langchain_core.messages import AIMessageChunk
+
+        mock_llm = MagicMock()
+        mock_llm.bind_tools.return_value = mock_llm
+        mock_llm.stream.return_value = iter(
+            [AIMessageChunk(content="streamed reply")]
+        )
+
+        think = make_think_node(mock_llm, system_prompt="You are Pip.")
+        state = AgentState(
+            messages=[HumanMessage(content="hello")],
+            project_context="",
+            iteration_count=0,
+        )
+        result = think(state)
+        assert result["messages"][-1].content == "streamed reply"
+        mock_llm.invoke.assert_not_called()
